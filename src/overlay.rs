@@ -3,7 +3,7 @@ use std::process::{Command, Stdio};
 use crate::compositor::{Compositor, detect_compositor};
 use crate::model::{trim_float, RuntimeOutput};
 
-fn launch_overlay_process(output: &RuntimeOutput) -> Option<u32> {
+fn launch_overlay_process(output: &RuntimeOutput, color: egui::Color32) -> Option<u32> {
     let exe = std::env::current_exe().ok()?;
 
     let display_name = output.display_id();
@@ -30,6 +30,8 @@ fn launch_overlay_process(output: &RuntimeOutput) -> Option<u32> {
         .arg(&connector)
         .arg("--display-name")
         .arg(&display_name)
+        .arg("--color-rgb")
+        .arg(format!("{},{},{}", color.r(), color.g(), color.b()))
         .arg("--x")
         .arg(output.layout_x.to_string())
         .arg("--y")
@@ -108,11 +110,16 @@ fn launch_overlay_process(output: &RuntimeOutput) -> Option<u32> {
 
 pub fn spawn_identify_overlays(outputs: &[RuntimeOutput]) -> Vec<u32> {
     let mut pids = Vec::new();
+    let active_ids = outputs
+        .iter()
+        .map(RuntimeOutput::display_id)
+        .collect::<Vec<_>>();
     for output in outputs {
         if output.layout_width <= 0 || output.layout_height <= 0 {
             continue;
         }
-        if let Some(pid) = launch_overlay_process(output) {
+        let color = crate::colors::color_for_id_among(&output.display_id(), &active_ids);
+        if let Some(pid) = launch_overlay_process(output, color) {
             pids.push(pid);
         }
     }

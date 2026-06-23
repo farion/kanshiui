@@ -1,4 +1,5 @@
 mod app;
+mod colors;
 mod compositor;
 mod hyprland;
 mod kanshi_config;
@@ -13,6 +14,7 @@ mod ui;
 
 use app::KanshiApp;
 use eframe::egui;
+use egui::Color32;
 use overlay_app::{IdentifyOverlayApp, OverlayPayload};
 
 fn arg_value(args: &[String], key: &str) -> Option<String> {
@@ -26,6 +28,18 @@ fn arg_value(args: &[String], key: &str) -> Option<String> {
     None
 }
 
+fn parse_color_arg(value: Option<String>) -> Option<Color32> {
+    let value = value?;
+    let mut parts = value.split(',');
+    let r = parts.next()?.parse::<u8>().ok()?;
+    let g = parts.next()?.parse::<u8>().ok()?;
+    let b = parts.next()?.parse::<u8>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(Color32::from_rgb(r, g, b))
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--identify-overlay") {
@@ -35,10 +49,13 @@ fn main() -> eframe::Result<()> {
         let y = arg_value(&args, "--y")
             .and_then(|v| v.parse::<f32>().ok())
             .unwrap_or(0.0);
+        let display_name = arg_value(&args, "--display-name")
+            .unwrap_or_else(|| "Unknown Display".to_string());
         let payload = OverlayPayload {
             connector: arg_value(&args, "--connector").unwrap_or_else(|| "unknown".to_string()),
-            display_name: arg_value(&args, "--display-name")
-                .unwrap_or_else(|| "Unknown Display".to_string()),
+            color: parse_color_arg(arg_value(&args, "--color-rgb"))
+                .unwrap_or_else(|| crate::colors::color_for_id(&display_name)),
+            display_name,
             _scale: arg_value(&args, "--scale").unwrap_or_else(|| "1".to_string()),
             _mode: arg_value(&args, "--mode").unwrap_or_else(|| "unknown mode".to_string()),
         };

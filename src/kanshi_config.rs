@@ -135,26 +135,9 @@ pub fn generate_profile(profile: &Profile) -> String {
         by_id.insert(s.id.as_str(), s);
     }
 
-    // Decide whether to emit the canonical id or the connector name for
-    // each output. When multiple screens share the same canonical id (eg.
-    // identical monitors without serials) we must emit the connector name
-    // to keep outputs unique. Also prefer emitting the connector when it
-    // differs from the canonical id so the kanshi config unambiguously
-    // references the connector. When we choose to emit the connector we
-    // persist a kanshiui comment so the UI can recover the original
-    // friendly id on reload.
-    let counts = screen_multiset(&profile.screens);
     for screen in &profile.screens {
         let state = if screen.enabled { "enable" } else { "disable" };
-
-        let emit_id_raw = if counts.get(&screen.id).cloned().unwrap_or(0) > 1
-            || screen.connector_name != screen.id
-        {
-            screen.connector_name.clone()
-        } else {
-            screen.id.clone()
-        };
-        let id = format_output_id(&emit_id_raw);
+        let id = format_output_id(&screen.id);
 
         // If this screen is mirroring another and a valid target is set,
         // compute scale/position so the mirrored content fits centered
@@ -242,10 +225,9 @@ pub fn generate_profile(profile: &Profile) -> String {
             }
         }
 
-        // When we emitted the connector name (instead of the friendly id)
-        // persist that mapping in a kanshiui comment so the UI can restore
-        // the original friendly id on subsequent loads.
-        if emit_id_raw != screen.id {
+        // Persist the connector as UI-only metadata when it differs from the
+        // full device name. The kanshi output identifier remains screen.id.
+        if screen.connector_name != screen.id {
             out.push_str(&format!(
                 "  # kanshiui: screen id='{}' connector='{}'\n",
                 screen.id.replace('\'' , "\\'"),
@@ -760,5 +742,36 @@ profile "Office"{
         let out = generate_profile(&profile);
         assert!(out.contains("exec notify-send \"Office\""));
         assert!(out.contains("output eDP-1 enable mode 1920x1080@60Hz position 0,0 scale 1 transform normal"));
+    }
+
+    #[test]
+    fn generates_screen_ids_instead_of_connectors() {
+        let profile = Profile {
+            name: "Auto".to_string(),
+            screens: vec![ScreenConfig {
+                id: "Dell Inc. DELL P2723D 284T1L3".to_string(),
+                connector_name: "DP-2".to_string(),
+                enabled: true,
+                selected_mode: OutputMode {
+                    width: 2560,
+                    height: 1440,
+                    refresh_hz: 59.951,
+                },
+                available_modes: vec![],
+                scale: 1.0,
+                pos_x: 5120,
+                pos_y: 0,
+                mirror: false,
+                mirror_target: None,
+                rotation: 270,
+            }],
+            raw_range: None,
+        };
+
+        let out = generate_profile(&profile);
+
+        assert!(out.contains("# kanshiui: screen id='Dell Inc. DELL P2723D 284T1L3' connector='DP-2'"));
+        assert!(out.contains("output 'Dell Inc. DELL P2723D 284T1L3' enable mode 2560x1440@59.951Hz position 5120,0 scale 1 transform 270"));
+        assert!(!out.contains("output DP-2 enable"));
     }
 }

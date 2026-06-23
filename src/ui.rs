@@ -4,6 +4,7 @@ use eframe::egui;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 
 use crate::app::KanshiApp;
+use crate::colors::color_for_id_among;
 use crate::model::{trim_float, OutputMode, ScreenConfig};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
@@ -11,31 +12,6 @@ use std::hash::{Hash, Hasher};
 
 const CANVAS_MARGIN: f32 = 24.0;
 const PIXELS_PER_MODE_PIXEL: f32 = 0.12;
-
-// Deterministic palette of background colors that work with white text.
-// Palette chosen for perceptual distinctness while keeping white text
-// readable. Avoid near-duplicates (yellow/orange) that are too similar.
-const COLOR_PALETTE: [Color32; 12] = [
-    Color32::from_rgb(31, 119, 180),  // blue
-    Color32::from_rgb(255, 65, 54),   // vivid red-orange
-    Color32::from_rgb(44, 160, 44),   // green
-    Color32::from_rgb(214, 39, 40),   // red
-    Color32::from_rgb(148, 103, 189), // purple
-    Color32::from_rgb(0, 150, 136),   // teal
-    Color32::from_rgb(227, 119, 194), // pink
-    Color32::from_rgb(127, 127, 127), // gray
-    Color32::from_rgb(255, 193, 7),   // amber (but distinct from orange)
-    Color32::from_rgb(23, 190, 207),  // cyan
-    Color32::from_rgb(82, 84, 163),   // indigo
-    Color32::from_rgb(255, 102, 0),   // strong orange
-];
-
-pub(crate) fn color_for_id(id: &str) -> Color32 {
-    let mut hasher = DefaultHasher::new();
-    id.hash(&mut hasher);
-    let idx = (hasher.finish() as usize) % COLOR_PALETTE.len();
-    COLOR_PALETTE[idx]
-}
 
 pub fn render_main_ui(app: &mut KanshiApp, ctx: &egui::Context) {
     egui::TopBottomPanel::bottom("bottom_bar").show(ctx, |ui| {
@@ -103,6 +79,12 @@ pub fn render_main_ui(app: &mut KanshiApp, ctx: &egui::Context) {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    let runtime_color_ids = app
+                        .state
+                        .connected_outputs
+                        .iter()
+                        .map(|output| output.display_id())
+                        .collect::<Vec<_>>();
                     if let Some(profile) = app.state.current_profile.as_mut() {
                         if app.state.current_profile_read_only {
                             ui.label(
@@ -133,6 +115,15 @@ pub fn render_main_ui(app: &mut KanshiApp, ctx: &egui::Context) {
                         let gap = 6.0f32;
                         ui.add_space(6.0);
                         let last = profile.screens.len().saturating_sub(1);
+                        let active_color_ids = if runtime_color_ids.is_empty() {
+                            profile
+                                .screens
+                                .iter()
+                                .map(|screen| screen.id.clone())
+                                .collect::<Vec<_>>()
+                        } else {
+                            runtime_color_ids.clone()
+                        };
 
                         // Precompute candidate mirror target lists for each screen to
                         // avoid immutable borrows of profile.screens while we iterate
@@ -188,7 +179,7 @@ pub fn render_main_ui(app: &mut KanshiApp, ctx: &egui::Context) {
                             ui.add_enabled_ui(!app.state.current_profile_read_only, |ui| {
                                 ui.horizontal(|ui| {
                                     // Left color bar spanning the whole card height
-                                    let left_color = color_for_id(&format!("{}||{}", screen.id, screen.connector_name));
+                                    let left_color = color_for_id_among(&screen.id, &active_color_ids);
                                     let (bar_rect, _resp) = ui.allocate_exact_size(
                                         Vec2::new(8.0, box_height),
                                         Sense::hover(),
@@ -530,6 +521,12 @@ pub fn render_main_ui(app: &mut KanshiApp, ctx: &egui::Context) {
 // (identify overlay rendering moved to overlay_app.rs)
 
 fn render_canvas(app: &mut KanshiApp, ui: &mut egui::Ui, editable: bool) {
+    let runtime_color_ids = app
+        .state
+        .connected_outputs
+        .iter()
+        .map(|output| output.display_id())
+        .collect::<Vec<_>>();
     let profile = match app.state.current_profile.as_mut() {
         Some(p) => p,
         None => return,
@@ -542,6 +539,15 @@ fn render_canvas(app: &mut KanshiApp, ui: &mut egui::Ui, editable: bool) {
     let visible_indices: Vec<usize> = (0..profile.screens.len())
         .filter(|&i| profile.screens[i].enabled && !profile.screens[i].mirror)
         .collect();
+    let active_color_ids = if runtime_color_ids.is_empty() {
+        profile
+            .screens
+            .iter()
+            .map(|screen| screen.id.clone())
+            .collect::<Vec<_>>()
+    } else {
+        runtime_color_ids
+    };
 
     // Compute bounding box in physical pixels (taking rotation/scale into account
     // for sizes) so we can make the scrollable content large enough to contain
@@ -734,7 +740,7 @@ fn render_canvas(app: &mut KanshiApp, ui: &mut egui::Ui, editable: bool) {
                 // fallback to gray when disabled so the user can tell disabled
                 // screens apart. Keep text white for contrast.
                 let fill = if screen.enabled {
-                    let mut c = color_for_id(&format!("{}||{}", screen.id, screen.connector_name));
+                    let mut c = color_for_id_among(&screen.id, &active_color_ids);
                     // make slightly darker / semi-opaque for canvas readability
                     c = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 230);
                     c
