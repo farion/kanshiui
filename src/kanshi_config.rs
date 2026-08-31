@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use tempfile::NamedTempFile;
 
-use crate::model::{trim_float, OutputMode, Profile, ScreenConfig};
+use crate::model::{screen_identifier, trim_float, OutputMode, Profile, ScreenConfig};
 
 pub fn kanshi_config_path() -> Result<PathBuf> {
     // Use a dedicated config file for the UI-managed config. The filename is
@@ -62,6 +62,8 @@ pub fn parse_profiles(content: &str) -> Result<Vec<Profile>> {
 }
 
 pub fn upsert_profile(path: &Path, profile: &Profile) -> Result<()> {
+    validate_profile(profile)?;
+
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create config dir {}", parent.display()))?;
@@ -128,23 +130,48 @@ pub fn generate_profile(profile: &Profile) -> String {
         "profile \"{}\"{{\n",
         escape_double_quotes(&profile.name)
     ));
-    // Build a lookup of screens by id to resolve mirror targets without
+    // Build a lookup of screens by composite identifier to resolve mirror
+    // targets without
     // re-borrowing the profile during iteration.
-    let mut by_id: HashMap<&str, &ScreenConfig> = HashMap::new();
+    let mut by_id: HashMap<String, &ScreenConfig> = HashMap::new();
     for s in &profile.screens {
-        by_id.insert(s.id.as_str(), s);
+        by_id.insert(s.screen_identifier(), s);
+    }
+
+    let mut id_occurrences: HashMap<&str, usize> = HashMap::new();
+    for s in &profile.screens {
+        *id_occurrences.entry(s.id.as_str()).or_insert(0) += 1;
     }
 
     for screen in &profile.screens {
         let state = if screen.enabled { "enable" } else { "disable" };
-        let id = format_output_id(&screen.id);
+        // Enabled outputs use the display name for better portability.
+        // When a display name appears multiple times and this output is
+        // disabled, use the connector to avoid duplicate kanshi output
+        // directives.
+        let duplicated_name = id_occurrences.get(screen.id.as_str()).copied().unwrap_or(0) > 1;
+        let output_selector = if duplicated_name && !screen.enabled {
+            &screen.connector_name
+        } else {
+            &screen.id
+        };
+        let id = format_output_id(output_selector);
+        let screen_key = screen.screen_identifier();
+        let escaped_key = screen_key.replace('\'', "\\'");
+        let escaped_id = screen.id.replace('\'', "\\'");
+        let escaped_connector = screen.connector_name.replace('\'', "\\'");
 
         // If this screen is mirroring another and a valid target is set,
         // compute scale/position so the mirrored content fits centered
         // inside the target's visible area while preserving aspect ratio.
         if screen.mirror {
             if let Some(ref target_id) = screen.mirror_target {
-                if let Some(target) = by_id.get(target_id.as_str()) {
+                if let Some(target) = by_id.get(target_id) {
+                    out.push_str(&format!("  # kanshiui: screen key='{}'\n", escaped_key));
+                    out.push_str(&format!(
+                        "  # kanshiui: screen id='{}' connector='{}'\n",
+                        escaped_id, escaped_connector,
+                    ));
                     // Physical sizes (pixels)
                     // Account for rotation when computing physical sizes.
                     let (t_w, t_h) = if target.rotation % 180 != 0 {
@@ -197,12 +224,11 @@ pub fn generate_profile(profile: &Profile) -> String {
                     // Emit a kanshiui comment so the editor can recover mirror
                     // metadata later. This is ignored by kanshi but parsed by
                     // the UI when loading profiles.
-                    // Use the original friendly id and the matching target id
-                    // (these are the ScreenConfig.id values stored in the
-                    // profile) so the UI can reconstruct mirror links.
+                    // Use composite identifiers so mirror metadata remains
+                    // unambiguous when multiple outputs share a display id.
                     out.push_str(&format!(
                         "  # kanshiui: mirror id='{}' target='{}'\n",
-                        screen.id.replace('\'' , "\\'"),
+                        escaped_key,
                         target_id.replace('\'' , "\\'"),
                     ));
                     let transform_str = match screen.rotation {
@@ -225,15 +251,12 @@ pub fn generate_profile(profile: &Profile) -> String {
             }
         }
 
-        // Persist the connector as UI-only metadata when it differs from the
-        // full device name. The kanshi output identifier remains screen.id.
-        if screen.connector_name != screen.id {
-            out.push_str(&format!(
-                "  # kanshiui: screen id='{}' connector='{}'\n",
-                screen.id.replace('\'' , "\\'"),
-                screen.connector_name.replace('\'' , "\\'"),
-            ));
-        }
+        // Persist the composite screen identifier as UI metadata.
+        out.push_str(&format!("  # kanshiui: screen key='{}'\n", escaped_key));
+        out.push_str(&format!(
+            "  # kanshiui: screen id='{}' connector='{}'\n",
+            escaped_id, escaped_connector,
+        ));
 
         // Fallback: write the stored position/scale
         let transform_str = match screen.rotation {
@@ -263,7 +286,7 @@ pub fn generate_profile(profile: &Profile) -> String {
 pub fn screen_multiset(screens: &[ScreenConfig]) -> HashMap<String, usize> {
     let mut set = HashMap::new();
     for screen in screens {
-        *set.entry(screen.id.clone()).or_insert(0) += 1;
+        *set.entry(screen.screen_identifier()).or_insert(0) += 1;
     }
     set
 }
@@ -276,16 +299,19 @@ fn parse_profile_body(body: &str, aliases: &HashMap<String, String>) -> Result<V
     let mut screens = Vec::new();
 
     // Parse kanshiui-specific comments that persist UI-only metadata such as
-    // mirror settings and screen->connector mappings. Comment formats:
-    //   # kanshiui: mirror id='SCREEN_ID' target='TARGET_ID'
+    // mirror settings and composite identifiers. Comment formats:
+    //   # kanshiui: mirror id='SCREEN_KEY' target='TARGET_KEY'
+    //   # kanshiui: screen key='SCREEN_KEY'
     //   # kanshiui: screen id='SCREEN_ID' connector='CONNECTOR'
     let mirror_re = Regex::new(r#"^\s*#\s*kanshiui:\s*mirror\s+id='([^']+)'\s+target='([^']+)'\s*$"#)?;
+    let screen_key_re = Regex::new(r#"^\s*#\s*kanshiui:\s*screen\s+key='([^']+)'\s*$"#)?;
     let screen_re = Regex::new(r#"^\s*#\s*kanshiui:\s*screen\s+id='([^']+)'\s+connector='([^']+)'\s*$"#)?;
     let mut mirror_map: HashMap<String, String> = HashMap::new();
-    // maps friendly id -> connector (persisted when connector emitted)
-    let mut screen_to_connector: HashMap<String, String> = HashMap::new();
-    // reverse map: connector -> friendly id
-    let mut connector_to_screen: HashMap<String, String> = HashMap::new();
+    // Legacy mapping support for old comments.
+    let mut legacy_screen_to_connector: HashMap<String, String> = HashMap::new();
+    let mut legacy_connector_to_screen: HashMap<String, String> = HashMap::new();
+    // map output id token from the following output line -> composite key.
+    let mut line_output_to_key: HashMap<String, String> = HashMap::new();
     for line in body.lines() {
         if let Some(caps) = mirror_re.captures(line) {
             let id = caps.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
@@ -295,12 +321,25 @@ fn parse_profile_body(body: &str, aliases: &HashMap<String, String>) -> Result<V
             }
             continue;
         }
+        if let Some(caps) = screen_key_re.captures(line) {
+            let key = caps.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
+            if key.is_empty() {
+                continue;
+            }
+            if let Some((id, connector)) = key.split_once("||") {
+                if !id.trim().is_empty() && !connector.trim().is_empty() {
+                    line_output_to_key.insert(id.to_string(), key.clone());
+                    line_output_to_key.insert(connector.to_string(), key);
+                }
+            }
+            continue;
+        }
         if let Some(caps) = screen_re.captures(line) {
             let id = caps.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
             let conn = caps.get(2).map(|m| m.as_str()).unwrap_or("").to_string();
             if !id.is_empty() && !conn.is_empty() {
-                screen_to_connector.insert(id.clone(), conn.clone());
-                connector_to_screen.insert(conn, id);
+                legacy_screen_to_connector.insert(id.clone(), conn.clone());
+                legacy_connector_to_screen.insert(conn, id);
             }
         }
     }
@@ -315,23 +354,23 @@ fn parse_profile_body(body: &str, aliases: &HashMap<String, String>) -> Result<V
         }
         if let Some(caps) = inline_re.captures(line) {
             if let Some(mut screen) = caps_to_screen(&caps, aliases) {
-                // If we have a stored mapping from connector->friendly id, use
-                // it to recover the friendly id when the inline output line
-                // referenced the connector. Conversely, if a screen->connector
-                // mapping exists (we previously emitted connector), use it to
-                // set the connector_name.
-                if let Some(friendly) = connector_to_screen.get(&screen.id) {
-                    // inline line used connector; restore friendly id
+                if let Some(key) = line_output_to_key.get(&screen.id).cloned() {
+                    if let Some((id, conn)) = key.split_once("||") {
+                        screen.id = id.to_string();
+                        screen.connector_name = conn.to_string();
+                    }
+                } else if let Some(friendly) = legacy_connector_to_screen.get(&screen.id) {
+                    // Legacy inline line used connector; restore friendly id.
                     screen.connector_name = screen.id.clone();
                     screen.id = friendly.clone();
-                } else if let Some(conn) = screen_to_connector.get(&screen.id) {
-                    // inline line used friendly id but we have a saved connector
+                } else if let Some(conn) = legacy_screen_to_connector.get(&screen.id) {
+                    // Legacy inline line used friendly id.
                     screen.connector_name = conn.clone();
                 }
 
                 // Apply kanshiui mirror metadata when present for inline
                 // output lines as well.
-                if let Some(t) = mirror_map.get(&screen.id) {
+                if let Some(t) = mirror_map.get(&screen.screen_identifier()) {
                     screen.mirror = true;
                     screen.mirror_target = Some(t.clone());
                 }
@@ -402,23 +441,26 @@ fn parse_profile_body(body: &str, aliases: &HashMap<String, String>) -> Result<V
             }
             let mut mirror = false;
             let mut mirror_target = None;
-            if let Some(t) = mirror_map.get(&output_id) {
+            let mut id_val = output_id.clone();
+            let mut conn_val = output_id.clone();
+            if let Some(key) = line_output_to_key.get(&output_id) {
+                if let Some((id, conn)) = key.split_once("||") {
+                    id_val = id.to_string();
+                    conn_val = conn.to_string();
+                }
+            } else if let Some(friendly) = legacy_connector_to_screen.get(&output_id) {
+                id_val = friendly.clone();
+                conn_val = output_id.clone();
+            } else if let Some(conn) = legacy_screen_to_connector.get(&output_id) {
+                id_val = output_id.clone();
+                conn_val = conn.clone();
+            }
+
+            let key = screen_identifier(&id_val, &conn_val);
+            if let Some(t) = mirror_map.get(&key) {
                 mirror = true;
                 mirror_target = Some(t.clone());
             }
-
-            // If we have a stored mapping, convert output_id (which may be a
-            // connector or a friendly id) into the proper pair of id and
-            // connector_name.
-            let (id_val, conn_val) = if let Some(friendly) = connector_to_screen.get(&output_id) {
-                // output_id was a connector
-                (friendly.clone(), output_id.clone())
-            } else if let Some(conn) = screen_to_connector.get(&output_id) {
-                // output_id was a friendly id
-                (output_id.clone(), conn.clone())
-            } else {
-                (output_id.clone(), output_id.clone())
-            };
 
             screens.push(ScreenConfig {
                 id: id_val,
@@ -675,6 +717,26 @@ fn atomic_write(path: &Path, content: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_profile(profile: &Profile) -> Result<()> {
+    let mut enabled_per_name: HashMap<&str, usize> = HashMap::new();
+    for screen in &profile.screens {
+        if screen.enabled {
+            *enabled_per_name.entry(screen.id.as_str()).or_insert(0) += 1;
+        }
+    }
+
+    if let Some((name, count)) = enabled_per_name.into_iter().find(|(_, count)| *count > 1) {
+        anyhow::bail!(
+            "Profile '{}' enables '{}' {} times. Kanshi cannot enable the same name twice.",
+            profile.name,
+            name,
+            count
+        );
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -745,7 +807,7 @@ profile "Office"{
     }
 
     #[test]
-    fn generates_screen_ids_instead_of_connectors() {
+    fn generates_connector_outputs_and_composite_metadata() {
         let profile = Profile {
             name: "Auto".to_string(),
             screens: vec![ScreenConfig {
@@ -770,8 +832,143 @@ profile "Office"{
 
         let out = generate_profile(&profile);
 
+        assert!(out.contains("# kanshiui: screen key='Dell Inc. DELL P2723D 284T1L3||DP-2'"));
         assert!(out.contains("# kanshiui: screen id='Dell Inc. DELL P2723D 284T1L3' connector='DP-2'"));
         assert!(out.contains("output 'Dell Inc. DELL P2723D 284T1L3' enable mode 2560x1440@59.951Hz position 5120,0 scale 1 transform 270"));
-        assert!(!out.contains("output DP-2 enable"));
+    }
+
+    #[test]
+    fn generates_connector_output_for_duplicate_display_names() {
+        let profile = Profile {
+            name: "Duplicates".to_string(),
+            screens: vec![
+                ScreenConfig {
+                    id: "Dell Inc. DELL P2723D BTKK0N3".to_string(),
+                    connector_name: "DP-3".to_string(),
+                    enabled: true,
+                    selected_mode: OutputMode {
+                        width: 2560,
+                        height: 1440,
+                        refresh_hz: 59.951,
+                    },
+                    available_modes: vec![],
+                    scale: 1.0,
+                    pos_x: 0,
+                    pos_y: 0,
+                    mirror: false,
+                    mirror_target: None,
+                    rotation: 0,
+                },
+                ScreenConfig {
+                    id: "Dell Inc. DELL P2723D BTKK0N3".to_string(),
+                    connector_name: "DVI-I-2".to_string(),
+                    enabled: false,
+                    selected_mode: OutputMode {
+                        width: 2560,
+                        height: 1440,
+                        refresh_hz: 59.951,
+                    },
+                    available_modes: vec![],
+                    scale: 1.0,
+                    pos_x: 2560,
+                    pos_y: 0,
+                    mirror: false,
+                    mirror_target: None,
+                    rotation: 0,
+                },
+            ],
+            raw_range: None,
+        };
+
+        let out = generate_profile(&profile);
+
+        assert!(out.contains("# kanshiui: screen key='Dell Inc. DELL P2723D BTKK0N3||DP-3'"));
+        assert!(out.contains("# kanshiui: screen key='Dell Inc. DELL P2723D BTKK0N3||DVI-I-2'"));
+        assert!(out.contains("# kanshiui: screen id='Dell Inc. DELL P2723D BTKK0N3' connector='DP-3'"));
+        assert!(out.contains("# kanshiui: screen id='Dell Inc. DELL P2723D BTKK0N3' connector='DVI-I-2'"));
+        assert!(out.contains("output 'Dell Inc. DELL P2723D BTKK0N3' enable mode 2560x1440@59.951Hz"));
+        assert!(out.contains("output DVI-I-2 disable mode 2560x1440@59.951Hz"));
+    }
+
+    #[test]
+    fn validation_rejects_enabling_duplicate_display_names() {
+        let profile = Profile {
+            name: "Invalid".to_string(),
+            screens: vec![
+                ScreenConfig {
+                    id: "Dell Inc. DELL P2723D BTKK0N3".to_string(),
+                    connector_name: "DP-3".to_string(),
+                    enabled: true,
+                    selected_mode: OutputMode {
+                        width: 2560,
+                        height: 1440,
+                        refresh_hz: 59.951,
+                    },
+                    available_modes: vec![],
+                    scale: 1.0,
+                    pos_x: 0,
+                    pos_y: 0,
+                    mirror: false,
+                    mirror_target: None,
+                    rotation: 0,
+                },
+                ScreenConfig {
+                    id: "Dell Inc. DELL P2723D BTKK0N3".to_string(),
+                    connector_name: "DVI-I-2".to_string(),
+                    enabled: true,
+                    selected_mode: OutputMode {
+                        width: 2560,
+                        height: 1440,
+                        refresh_hz: 59.951,
+                    },
+                    available_modes: vec![],
+                    scale: 1.0,
+                    pos_x: 2560,
+                    pos_y: 0,
+                    mirror: false,
+                    mirror_target: None,
+                    rotation: 0,
+                },
+            ],
+            raw_range: None,
+        };
+
+        let err = validate_profile(&profile).expect_err("duplicate enabled names must fail");
+        assert!(
+            err.to_string()
+                .contains("cannot enable the same name twice")
+        );
+    }
+
+    #[test]
+    fn parses_composite_screen_key_comment() {
+        let input = r#"profile "Auto"{
+  # kanshiui: screen key='Dell Inc. DELL P2723D HJPV1L3||DP-2'
+  output 'Dell Inc. DELL P2723D HJPV1L3' enable mode 2560x1440@60Hz position 0,0 scale 1
+}"#;
+        let profiles = parse_profiles(input).expect("profiles parsed");
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].screens.len(), 1);
+        assert_eq!(profiles[0].screens[0].id, "Dell Inc. DELL P2723D HJPV1L3");
+        assert_eq!(profiles[0].screens[0].connector_name, "DP-2");
+    }
+
+    #[test]
+    fn parses_composite_mirror_comment() {
+        let input = r#"profile "Mirror"{
+  # kanshiui: mirror id='Dell A||DP-1' target='Dell B||DP-2'
+  # kanshiui: screen key='Dell A||DP-1'
+  output 'Dell A' enable mode 1920x1080@60Hz position 0,0 scale 1
+  # kanshiui: screen key='Dell B||DP-2'
+  output 'Dell B' enable mode 1920x1080@60Hz position 1920,0 scale 1
+}"#;
+        let profiles = parse_profiles(input).expect("profiles parsed");
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].screens.len(), 2);
+        assert!(profiles[0].screens[0].mirror);
+        assert_eq!(
+            profiles[0].screens[0].mirror_target.as_deref(),
+            Some("Dell B||DP-2")
+        );
     }
 }

@@ -83,7 +83,7 @@ pub fn render_main_ui(app: &mut KanshiApp, ctx: &egui::Context) {
                         .state
                         .connected_outputs
                         .iter()
-                        .map(|output| output.display_id())
+                        .map(|output| output.screen_identifier())
                         .collect::<Vec<_>>();
                     if let Some(profile) = app.state.current_profile.as_mut() {
                         if app.state.current_profile_read_only {
@@ -91,19 +91,14 @@ pub fn render_main_ui(app: &mut KanshiApp, ctx: &egui::Context) {
                                 "This profile does not match current hardware and is read-only.",
                             );
                         }
-                        // Build a map of runtime-available modes keyed by display id and connector name,
-                        // and a map to resolve a screen id to the actual connector name (eg. DVI-I-2).
+                        // Build a map of runtime-available modes keyed by composite
+                        // identifier and connector name.
                         let mut runtime_modes: HashMap<String, Vec<OutputMode>> = HashMap::new();
-                        let mut runtime_connectors: HashMap<String, String> = HashMap::new();
                         for out in &app.state.connected_outputs {
-                            let did = out.display_id();
+                            let did = out.screen_identifier();
                             runtime_modes.insert(did.clone(), out.available_modes.clone());
                             runtime_modes
                                 .insert(out.connector_name.clone(), out.available_modes.clone());
-                            // Map both display id and connector name to the connector name
-                            runtime_connectors.insert(did, out.connector_name.clone());
-                            runtime_connectors
-                                .insert(out.connector_name.clone(), out.connector_name.clone());
                         }
 
                         // Make each screen box fill the full sidebar width and have
@@ -119,7 +114,7 @@ pub fn render_main_ui(app: &mut KanshiApp, ctx: &egui::Context) {
                             profile
                                 .screens
                                 .iter()
-                                .map(|screen| screen.id.clone())
+                                .map(|screen| screen.screen_identifier())
                                 .collect::<Vec<_>>()
                         } else {
                             runtime_color_ids.clone()
@@ -139,8 +134,12 @@ pub fn render_main_ui(app: &mut KanshiApp, ctx: &egui::Context) {
                             let list = profile
                                 .screens
                                 .iter()
-                                .filter(|o| o.enabled && !o.mirror && o.id != s.id)
-                                .map(|o| o.id.clone())
+                                .filter(|o| {
+                                    o.enabled
+                                        && !o.mirror
+                                        && o.screen_identifier() != s.screen_identifier()
+                                })
+                                .map(|o| o.screen_identifier())
                                 .collect::<Vec<_>>();
                             candidate_lists.push(list);
                             // Store the physical width/height adjusted for rotation
@@ -150,7 +149,7 @@ pub fn render_main_ui(app: &mut KanshiApp, ctx: &egui::Context) {
                                 (s.selected_mode.width as i32, s.selected_mode.height as i32)
                             };
                             physical_snapshot.push((
-                                s.id.clone(),
+                                s.screen_identifier(),
                                 s.pos_x,
                                 s.pos_y,
                                 pw,
@@ -179,7 +178,8 @@ pub fn render_main_ui(app: &mut KanshiApp, ctx: &egui::Context) {
                             ui.add_enabled_ui(!app.state.current_profile_read_only, |ui| {
                                 ui.horizontal(|ui| {
                                     // Left color bar spanning the whole card height
-                                    let left_color = color_for_id_among(&screen.id, &active_color_ids);
+                                    let left_color =
+                                        color_for_id_among(&screen.screen_identifier(), &active_color_ids);
                                     let (bar_rect, _resp) = ui.allocate_exact_size(
                                         Vec2::new(8.0, box_height),
                                         Sense::hover(),
@@ -188,28 +188,9 @@ pub fn render_main_ui(app: &mut KanshiApp, ctx: &egui::Context) {
                                     ui.add_space(8.0);
 
                                     ui.vertical(|ui| {
-                                        // Title: show screen id and connector at the top of the card
-                                        // Use white text for the title so it contrasts with the
-                                        // color bar background.
-                                        // Title: screen id as main title, connector in parentheses
-                                        // If the connector stored in the screen struct isn't
-                                        // the canonical connector, try to resolve it from
-                                        // the runtime_connectors map.
-                                        // Prefer the connector stored in the ScreenConfig
-                                        // when present; fall back to the runtime map
-                                        // when the ScreenConfig only contains a
-                                        // friendly id.
-                                        let conn = if screen.connector_name != screen.id {
-                                            screen.connector_name.clone()
-                                        } else {
-                                            runtime_connectors
-                                                .get(&screen.id)
-                                                .cloned()
-                                                .unwrap_or_else(|| screen.connector_name.clone())
-                                        };
                                         ui.colored_label(
                                             Color32::WHITE,
-                                            format!("{} ({})", screen.id, conn),
+                                            screen.screen_identifier_label(),
                                         );
                                         egui::Grid::new(format!("grid-{}", uid))
                                             .num_columns(2)
@@ -327,9 +308,6 @@ pub fn render_main_ui(app: &mut KanshiApp, ctx: &egui::Context) {
                                                         "None",
                                                     );
                                                     for cand in candidates.iter() {
-                                                        // Ensure the candidate label shows the
-                                                        // friendly id but mirror_target stores
-                                                        // the friendly id, so this remains stable.
                                                         ui.selectable_value(
                                                             &mut screen.mirror_target,
                                                             Some(cand.clone()),
@@ -353,7 +331,7 @@ pub fn render_main_ui(app: &mut KanshiApp, ctx: &egui::Context) {
                                                     for (oid, ox, oy, ow, oh, omirror) in
                                                         &physical_snapshot
                                                     {
-                                                        if *oid == screen.id {
+                                                        if *oid == screen.screen_identifier() {
                                                             continue;
                                                         }
                                                         // skip mirrored screens; they are not visible
@@ -525,7 +503,7 @@ fn render_canvas(app: &mut KanshiApp, ui: &mut egui::Ui, editable: bool) {
         .state
         .connected_outputs
         .iter()
-        .map(|output| output.display_id())
+        .map(|output| output.screen_identifier())
         .collect::<Vec<_>>();
     let profile = match app.state.current_profile.as_mut() {
         Some(p) => p,
@@ -543,7 +521,7 @@ fn render_canvas(app: &mut KanshiApp, ui: &mut egui::Ui, editable: bool) {
         profile
             .screens
             .iter()
-            .map(|screen| screen.id.clone())
+            .map(|screen| screen.screen_identifier())
             .collect::<Vec<_>>()
     } else {
         runtime_color_ids
@@ -605,7 +583,7 @@ fn render_canvas(app: &mut KanshiApp, ui: &mut egui::Ui, editable: bool) {
     // panned when parts of the layout are out of view.
     egui::ScrollArea::both()
         .auto_shrink([false, false])
-        .id_source("canvas-scroll")
+        .id_salt("canvas-scroll")
         .show(ui, |ui| {
             let (content_rect, _) = ui.allocate_exact_size(Vec2::new(content_w, content_h), Sense::hover());
             let painter = ui.painter_at(content_rect);
@@ -660,7 +638,6 @@ fn render_canvas(app: &mut KanshiApp, ui: &mut egui::Ui, editable: bool) {
                         let anchor_offset_y = pointer_pos.y - screen_rect.top();
                         app.state.drag_anchor_screen = Some(i);
                         app.state.drag_anchor_offset = Some((anchor_offset_x, anchor_offset_y));
-                        app.state.drag_snap_active = false;
                         // Capture the canvas origin at drag start so the
                         // scrollable content remains stable while dragging.
                         app.state.drag_canvas_origin = Some((origin_x, origin_y));
@@ -740,7 +717,7 @@ fn render_canvas(app: &mut KanshiApp, ui: &mut egui::Ui, editable: bool) {
                 // fallback to gray when disabled so the user can tell disabled
                 // screens apart. Keep text white for contrast.
                 let fill = if screen.enabled {
-                    let mut c = color_for_id_among(&screen.id, &active_color_ids);
+                    let mut c = color_for_id_among(&screen.screen_identifier(), &active_color_ids);
                     // make slightly darker / semi-opaque for canvas readability
                     c = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 230);
                     c

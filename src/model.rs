@@ -42,6 +42,14 @@ impl RuntimeOutput {
             &self.connector_name,
         )
     }
+
+    pub fn screen_identifier(&self) -> String {
+        screen_identifier(&self.display_id(), &self.connector_name)
+    }
+
+    pub fn screen_identifier_label(&self) -> String {
+        screen_identifier_label(&self.display_id(), &self.connector_name)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -55,13 +63,23 @@ pub struct ScreenConfig {
     pub pos_x: i32,
     pub pos_y: i32,
     // Mirroring: when true this screen mirrors another target specified by
-    // `mirror_target` (the target's screen id). When mirroring, the screen
-    // should not be shown on the canvas and is positioned/scaled to fit the
-    // target on save.
+    // `mirror_target` (the target's composite screen identifier: id||connector).
+    // When mirroring, the screen should not be shown on the canvas and is
+    // positioned/scaled to fit the target on save.
     pub mirror: bool,
     pub mirror_target: Option<String>,
     // Rotation in degrees: 0, 90, 180, 270
     pub rotation: i32,
+}
+
+impl ScreenConfig {
+    pub fn screen_identifier(&self) -> String {
+        screen_identifier(&self.id, &self.connector_name)
+    }
+
+    pub fn screen_identifier_label(&self) -> String {
+        screen_identifier_label(&self.id, &self.connector_name)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -153,6 +171,20 @@ pub fn canonical_display_id(
         connector_name.to_string()
     } else {
         parts.join(" ")
+    }
+}
+
+pub fn screen_identifier(id: &str, connector_name: &str) -> String {
+    format!("{}||{}", id.trim(), connector_name.trim())
+}
+
+pub fn screen_identifier_label(id: &str, connector_name: &str) -> String {
+    let id = id.trim();
+    let connector_name = connector_name.trim();
+    if connector_name.is_empty() || connector_name == id {
+        id.to_string()
+    } else {
+        format!("{} ({})", id, connector_name)
     }
 }
 

@@ -6,7 +6,7 @@ use crate::model::{trim_float, RuntimeOutput};
 fn launch_overlay_process(output: &RuntimeOutput, color: egui::Color32) -> Option<u32> {
     let exe = std::env::current_exe().ok()?;
 
-    let display_name = output.display_id();
+    let display_name = output.screen_identifier_label();
     let connector = output.connector_name.clone();
     let best_mode = output
         .available_modes
@@ -112,13 +112,13 @@ pub fn spawn_identify_overlays(outputs: &[RuntimeOutput]) -> Vec<u32> {
     let mut pids = Vec::new();
     let active_ids = outputs
         .iter()
-        .map(RuntimeOutput::display_id)
+        .map(RuntimeOutput::screen_identifier)
         .collect::<Vec<_>>();
     for output in outputs {
         if output.layout_width <= 0 || output.layout_height <= 0 {
             continue;
         }
-        let color = crate::colors::color_for_id_among(&output.display_id(), &active_ids);
+        let color = crate::colors::color_for_id_among(&output.screen_identifier(), &active_ids);
         if let Some(pid) = launch_overlay_process(output, color) {
             pids.push(pid);
         }

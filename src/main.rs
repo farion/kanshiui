@@ -62,7 +62,7 @@ fn main() -> eframe::Result<()> {
 
         let options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_title(format!("Identify {}", payload.connector))
+                .with_title(format!("Identify {}", payload.display_name))
                 .with_inner_size([500.0, 180.0])
                 .with_transparent(true)
                 .with_decorations(false)
@@ -74,7 +74,7 @@ fn main() -> eframe::Result<()> {
         };
 
         return eframe::run_native(
-            &format!("Identify {}", payload.connector),
+            &format!("Identify {}", payload.display_name),
             options,
             Box::new(|_cc| Ok(Box::new(IdentifyOverlayApp::new(payload)))),
         );
