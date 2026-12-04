@@ -48,10 +48,6 @@ impl RuntimeOutput {
     pub fn screen_identifier(&self) -> String {
         screen_identifier(&self.display_id(), &self.connector_name)
     }
-
-    pub fn screen_identifier_label(&self) -> String {
-        screen_identifier_label(&self.display_id(), &self.connector_name)
-    }
 }
 
 #[derive(Clone, Debug)]

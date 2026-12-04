@@ -6,18 +6,20 @@ use crate::model::{RuntimeOutput, trim_float};
 fn launch_overlay_process(output: &RuntimeOutput, color: egui::Color32) -> Option<u32> {
     let exe = std::env::current_exe().ok()?;
 
-    let display_name = output.screen_identifier_label();
+    let display_name = output.display_id();
     let connector = output.connector_name.clone();
-    let best_mode = output
-        .available_modes
-        .iter()
-        .max_by(|a, b| {
-            let area_a = a.width as u64 * a.height as u64;
-            let area_b = b.width as u64 * b.height as u64;
-            area_a.cmp(&area_b).then_with(|| {
-                a.refresh_hz
-                    .partial_cmp(&b.refresh_hz)
-                    .unwrap_or(std::cmp::Ordering::Equal)
+    let current_mode = output
+        .current_mode
+        .as_ref()
+        .or_else(|| {
+            output.available_modes.iter().max_by(|a, b| {
+                let area_a = a.width as u64 * a.height as u64;
+                let area_b = b.width as u64 * b.height as u64;
+                area_a.cmp(&area_b).then_with(|| {
+                    a.refresh_hz
+                        .partial_cmp(&b.refresh_hz)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
             })
         })
         .map(|m| m.as_kanshi_mode())
@@ -39,7 +41,9 @@ fn launch_overlay_process(output: &RuntimeOutput, color: egui::Color32) -> Optio
         .arg("--scale")
         .arg(trim_float(output.current_scale))
         .arg("--mode")
-        .arg(best_mode)
+        .arg(current_mode)
+        .arg("--rotation")
+        .arg(output.current_rotation.to_string())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

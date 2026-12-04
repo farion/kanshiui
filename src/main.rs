@@ -11,6 +11,7 @@ mod output_backend;
 mod overlay;
 mod overlay_app;
 mod sway;
+mod theme;
 mod ui;
 
 use app::KanshiApp;
@@ -71,8 +72,11 @@ fn main() -> eframe::Result<()> {
             color: parse_color_arg(arg_value(&args, "--color-rgb"))
                 .unwrap_or_else(|| crate::colors::color_for_id(&display_name)),
             display_name,
-            _scale: arg_value(&args, "--scale").unwrap_or_else(|| "1".to_string()),
-            _mode: arg_value(&args, "--mode").unwrap_or_else(|| "unknown mode".to_string()),
+            scale: arg_value(&args, "--scale").unwrap_or_else(|| "1".to_string()),
+            mode: arg_value(&args, "--mode").unwrap_or_else(|| "unknown mode".to_string()),
+            rotation: arg_value(&args, "--rotation")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
         };
 
         let options = eframe::NativeOptions {
@@ -91,17 +95,26 @@ fn main() -> eframe::Result<()> {
         return eframe::run_native(
             &format!("Identify {}", payload.display_name),
             options,
-            Box::new(|_cc| Ok(Box::new(IdentifyOverlayApp::new(payload)))),
+            Box::new(|cc| {
+                theme::apply(&cc.egui_ctx);
+                Ok(Box::new(IdentifyOverlayApp::new(payload)))
+            }),
         );
     }
 
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_app_id(crate::mirror::UI_APP_ID),
+        viewport: egui::ViewportBuilder::default()
+            .with_app_id(crate::mirror::UI_APP_ID)
+            .with_inner_size([1200.0, 896.0])
+            .with_min_inner_size([720.0, 480.0]),
         ..Default::default()
     };
     eframe::run_native(
         "KanshiUI",
         options,
-        Box::new(|_cc| Ok(Box::new(KanshiApp::new()))),
+        Box::new(|cc| {
+            theme::apply(&cc.egui_ctx);
+            Ok(Box::new(KanshiApp::new()))
+        }),
     )
 }
