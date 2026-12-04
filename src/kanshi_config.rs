@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use tempfile::NamedTempFile;
 
-use crate::model::{screen_identifier, trim_float, OutputMode, Profile, ScreenConfig};
+use crate::model::{OutputMode, Profile, ScreenConfig, screen_identifier, trim_float};
 
 pub fn kanshi_config_path() -> Result<PathBuf> {
     // Use a dedicated config file for the UI-managed config. The filename is
@@ -77,24 +77,27 @@ pub fn upsert_profile(path: &Path, profile: &Profile) -> Result<()> {
     };
 
     let parsed = parse_profiles(&existing)?;
-    let replacement = generate_profile(profile);
+    let replacement = generate_profile_at(profile, path);
 
+    // Kanshi uses the first matching profile. Remove every old definition of
+    // this name and put the edited profile before all other profiles/includes.
+    // Keep global output defaults and aliases before it, since those can be
+    // referenced by the other profiles.
     let mut next = existing.clone();
-    if let Some(old) = parsed.into_iter().find(|p| p.name == profile.name) {
+    for old in parsed.iter().rev().filter(|p| p.name == profile.name) {
         if let Some((start, end)) = old.raw_range {
-            next.replace_range(start..end, &replacement);
-        } else {
-            if !next.ends_with('\n') && !next.is_empty() {
-                next.push('\n');
-            }
-            next.push_str(&replacement);
+            next.replace_range(start..end, "");
         }
-    } else {
-        if !next.ends_with('\n') && !next.is_empty() {
-            next.push('\n');
-        }
-        next.push_str(&replacement);
     }
+    let first_rule = Regex::new(r"(?m)^[ \t]*(?:profile\b|include\b)")?
+        .find(&next)
+        .map_or(next.len(), |m| m.start());
+    let separator = if first_rule > 0 && !next[..first_rule].ends_with('\n') {
+        "\n"
+    } else {
+        ""
+    };
+    next.insert_str(first_rule, &format!("{separator}{replacement}"));
 
     backup_existing(path)?;
     atomic_write(path, &next)?;
@@ -125,32 +128,28 @@ pub fn replace_config(path: &Path, contents: &str) -> Result<()> {
 }
 
 pub fn generate_profile(profile: &Profile) -> String {
+    let path = kanshi_config_path().unwrap_or_else(|_| PathBuf::from("kanshiui"));
+    generate_profile_at(profile, &path)
+}
+
+fn generate_profile_at(profile: &Profile, config: &Path) -> String {
+    let layout = crate::mirror::output_layout(profile);
     let mut out = String::new();
     out.push_str(&format!(
         "profile \"{}\"{{\n",
         escape_double_quotes(&profile.name)
     ));
-    // Build a lookup of screens by composite identifier to resolve mirror
-    // targets without
-    // re-borrowing the profile during iteration.
-    let mut by_id: HashMap<String, &ScreenConfig> = HashMap::new();
-    for s in &profile.screens {
-        by_id.insert(s.screen_identifier(), s);
-    }
-
     let mut id_occurrences: HashMap<&str, usize> = HashMap::new();
     for s in &profile.screens {
         *id_occurrences.entry(s.id.as_str()).or_insert(0) += 1;
     }
 
-    for screen in &profile.screens {
+    for screen in &layout.screens {
         let state = if screen.enabled { "enable" } else { "disable" };
-        // Enabled outputs use the display name for better portability.
-        // When a display name appears multiple times and this output is
-        // disabled, use the connector to avoid duplicate kanshi output
-        // directives.
+        // A display name is not a unique selector when two identical monitors
+        // are connected. Kanshi rejects profiles with the same selector twice.
         let duplicated_name = id_occurrences.get(screen.id.as_str()).copied().unwrap_or(0) > 1;
-        let output_selector = if duplicated_name && !screen.enabled {
+        let output_selector = if duplicated_name {
             &screen.connector_name
         } else {
             &screen.id
@@ -161,94 +160,14 @@ pub fn generate_profile(profile: &Profile) -> String {
         let escaped_id = screen.id.replace('\'', "\\'");
         let escaped_connector = screen.connector_name.replace('\'', "\\'");
 
-        // If this screen is mirroring another and a valid target is set,
-        // compute scale/position so the mirrored content fits centered
-        // inside the target's visible area while preserving aspect ratio.
-        if screen.mirror {
-            if let Some(ref target_id) = screen.mirror_target {
-                if let Some(target) = by_id.get(target_id) {
-                    out.push_str(&format!("  # kanshiui: screen key='{}'\n", escaped_key));
-                    out.push_str(&format!(
-                        "  # kanshiui: screen id='{}' connector='{}'\n",
-                        escaped_id, escaped_connector,
-                    ));
-                    // Physical sizes (pixels)
-                    // Account for rotation when computing physical sizes.
-                    let (t_w, t_h) = if target.rotation % 180 != 0 {
-                        (
-                            target.selected_mode.height as f64,
-                            target.selected_mode.width as f64,
-                        )
-                    } else {
-                        (
-                            target.selected_mode.width as f64,
-                            target.selected_mode.height as f64,
-                        )
-                    };
-                    let (s_w, s_h) = if screen.rotation % 180 != 0 {
-                        (
-                            screen.selected_mode.height as f64,
-                            screen.selected_mode.width as f64,
-                        )
-                    } else {
-                        (
-                            screen.selected_mode.width as f64,
-                            screen.selected_mode.height as f64,
-                        )
-                    };
-
-                    // Target virtual sizes = physical / target.scale
-                    let t_scale = if target.scale == 0.0 { 1.0 } else { target.scale };
-                    let t_vw = t_w / t_scale;
-                    let t_vh = t_h / t_scale;
-
-                    // Choose mirror scale so the mirror's virtual size fits
-                    // inside the target virtual size: s_w / m <= t_vw -> m >= s_w / t_vw
-                    let scale_w = s_w / t_vw;
-                    let scale_h = s_h / t_vh;
-                    let mirror_scale = scale_w.max(scale_h).max(0.0001);
-
-                    // The mirror's virtual size will be s_w / mirror_scale. To
-                    // convert that into physical pixels inside the target's
-                    // compositor space, multiply by the target's scale.
-                    let mirror_physical_w = (s_w / mirror_scale) * t_scale;
-                    let mirror_physical_h = (s_h / mirror_scale) * t_scale;
-
-                    // Center the mirrored content inside the target in physical
-                    // compositor pixels.
-                    let target_center_x = target.pos_x as f64 + t_w / 2.0;
-                    let target_center_y = target.pos_y as f64 + t_h / 2.0;
-                    let mirror_pos_x = (target_center_x - mirror_physical_w / 2.0).round() as i32;
-                    let mirror_pos_y = (target_center_y - mirror_physical_h / 2.0).round() as i32;
-
-                    // Emit a kanshiui comment so the editor can recover mirror
-                    // metadata later. This is ignored by kanshi but parsed by
-                    // the UI when loading profiles.
-                    // Use composite identifiers so mirror metadata remains
-                    // unambiguous when multiple outputs share a display id.
-                    out.push_str(&format!(
-                        "  # kanshiui: mirror id='{}' target='{}'\n",
-                        escaped_key,
-                        target_id.replace('\'' , "\\'"),
-                    ));
-                    let transform_str = match screen.rotation {
-                        0 => "normal".to_string(),
-                        90 => "90".to_string(),
-                        180 => "180".to_string(),
-                        270 => "270".to_string(),
-                        _ => "normal".to_string(),
-                    };
-                    out.push_str(&format!(
-                        "  output {id} {state} mode {} position {},{} scale {} transform {}\n",
-                        screen.selected_mode.as_kanshi_mode(),
-                        mirror_pos_x,
-                        mirror_pos_y,
-                        trim_float(mirror_scale),
-                        transform_str,
-                    ));
-                    continue;
-                }
-            }
+        if screen.mirror
+            && let Some(target_id) = &screen.mirror_target
+        {
+            out.push_str(&format!(
+                "  # kanshiui: mirror id='{}' target='{}'\n",
+                escaped_key,
+                target_id.replace('\'', "\\'"),
+            ));
         }
 
         // Persist the composite screen identifier as UI metadata.
@@ -275,10 +194,17 @@ pub fn generate_profile(profile: &Profile) -> String {
             transform_str,
         ));
     }
-    out.push_str(&format!(
-        "  exec notify-send \"{}\"\n",
-        escape_double_quotes(&profile.name)
-    ));
+    out.push_str(&crate::mirror::config_exec(&format!(
+        "notify-send {}",
+        crate::mirror::shell_quote(&profile.name)
+    )));
+    if let Ok(executable) = std::env::current_exe() {
+        out.push_str(&crate::mirror::config_hook(
+            &executable,
+            config,
+            &profile.name,
+        ));
+    }
     out.push_str("}\n");
     out
 }
@@ -303,16 +229,21 @@ fn parse_profile_body(body: &str, aliases: &HashMap<String, String>) -> Result<V
     //   # kanshiui: mirror id='SCREEN_KEY' target='TARGET_KEY'
     //   # kanshiui: screen key='SCREEN_KEY'
     //   # kanshiui: screen id='SCREEN_ID' connector='CONNECTOR'
-    let mirror_re = Regex::new(r#"^\s*#\s*kanshiui:\s*mirror\s+id='([^']+)'\s+target='([^']+)'\s*$"#)?;
+    let mirror_re =
+        Regex::new(r#"^\s*#\s*kanshiui:\s*mirror\s+id='([^']+)'\s+target='([^']+)'\s*$"#)?;
     let screen_key_re = Regex::new(r#"^\s*#\s*kanshiui:\s*screen\s+key='([^']+)'\s*$"#)?;
-    let screen_re = Regex::new(r#"^\s*#\s*kanshiui:\s*screen\s+id='([^']+)'\s+connector='([^']+)'\s*$"#)?;
+    let screen_re =
+        Regex::new(r#"^\s*#\s*kanshiui:\s*screen\s+id='([^']+)'\s+connector='([^']+)'\s*$"#)?;
     let mut mirror_map: HashMap<String, String> = HashMap::new();
     // Legacy mapping support for old comments.
     let mut legacy_screen_to_connector: HashMap<String, String> = HashMap::new();
     let mut legacy_connector_to_screen: HashMap<String, String> = HashMap::new();
-    // map output id token from the following output line -> composite key.
-    let mut line_output_to_key: HashMap<String, String> = HashMap::new();
-    for line in body.lines() {
+    // Associate metadata with a specific output line. Mapping by output name
+    // loses information when several identical displays share that name.
+    let lines: Vec<&str> = body.lines().collect();
+    let mut output_line_to_key: HashMap<usize, String> = HashMap::new();
+    let mut pending_screen_key = None;
+    for (index, line) in lines.iter().enumerate() {
         if let Some(caps) = mirror_re.captures(line) {
             let id = caps.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
             let target = caps.get(2).map(|m| m.as_str()).unwrap_or("").to_string();
@@ -326,12 +257,7 @@ fn parse_profile_body(body: &str, aliases: &HashMap<String, String>) -> Result<V
             if key.is_empty() {
                 continue;
             }
-            if let Some((id, connector)) = key.split_once("||") {
-                if !id.trim().is_empty() && !connector.trim().is_empty() {
-                    line_output_to_key.insert(id.to_string(), key.clone());
-                    line_output_to_key.insert(connector.to_string(), key);
-                }
-            }
+            pending_screen_key = Some(key);
             continue;
         }
         if let Some(caps) = screen_re.captures(line) {
@@ -342,9 +268,13 @@ fn parse_profile_body(body: &str, aliases: &HashMap<String, String>) -> Result<V
                 legacy_connector_to_screen.insert(conn, id);
             }
         }
+        if line.trim_start().starts_with("output ")
+            && let Some(key) = pending_screen_key.take()
+        {
+            output_line_to_key.insert(index, key);
+        }
     }
 
-    let lines: Vec<&str> = body.lines().collect();
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i].trim();
@@ -354,7 +284,7 @@ fn parse_profile_body(body: &str, aliases: &HashMap<String, String>) -> Result<V
         }
         if let Some(caps) = inline_re.captures(line) {
             if let Some(mut screen) = caps_to_screen(&caps, aliases) {
-                if let Some(key) = line_output_to_key.get(&screen.id).cloned() {
+                if let Some(key) = output_line_to_key.get(&i) {
                     if let Some((id, conn)) = key.split_once("||") {
                         screen.id = id.to_string();
                         screen.connector_name = conn.to_string();
@@ -381,6 +311,7 @@ fn parse_profile_body(body: &str, aliases: &HashMap<String, String>) -> Result<V
         }
 
         if line.starts_with("output ") && line.ends_with('{') {
+            let output_line_index = i;
             let output_id_token = line
                 .trim_end_matches('{')
                 .trim()
@@ -443,7 +374,7 @@ fn parse_profile_body(body: &str, aliases: &HashMap<String, String>) -> Result<V
             let mut mirror_target = None;
             let mut id_val = output_id.clone();
             let mut conn_val = output_id.clone();
-            if let Some(key) = line_output_to_key.get(&output_id) {
+            if let Some(key) = output_line_to_key.get(&output_line_index) {
                 if let Some((id, conn)) = key.split_once("||") {
                     id_val = id.to_string();
                     conn_val = conn.to_string();
@@ -582,10 +513,10 @@ fn parse_output_aliases(content: &str) -> Result<HashMap<String, String>> {
             i += 1;
             while i < lines.len() {
                 let inner = lines[i].trim();
-                if let Some(alias_caps) = alias_line_re.captures(inner) {
-                    if let Some(alias_name) = alias_caps.get(1) {
-                        aliases.insert(alias_name.as_str().to_string(), criteria.clone());
-                    }
+                if let Some(alias_caps) = alias_line_re.captures(inner)
+                    && let Some(alias_name) = alias_caps.get(1)
+                {
+                    aliases.insert(alias_name.as_str().to_string(), criteria.clone());
                 }
                 if inner == "}" {
                     break;
@@ -596,10 +527,10 @@ fn parse_output_aliases(content: &str) -> Result<HashMap<String, String>> {
             continue;
         }
 
-        if let Some(caps) = output_inline_alias_re.captures(line) {
-            if let (Some(criteria), Some(alias)) = (caps.get(1), caps.get(2)) {
-                aliases.insert(alias.as_str().to_string(), unquote(criteria.as_str()));
-            }
+        if let Some(caps) = output_inline_alias_re.captures(line)
+            && let (Some(criteria), Some(alias)) = (caps.get(1), caps.get(2))
+        {
+            aliases.insert(alias.as_str().to_string(), unquote(criteria.as_str()));
         }
 
         i += 1;
@@ -695,7 +626,7 @@ fn backup_existing(path: &Path) -> Result<()> {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
-            .as_secs()
+            .as_nanos()
     );
     let backup = PathBuf::from(format!("{}.bak.{}", path.display(), ts));
     fs::copy(path, &backup)
@@ -718,28 +649,143 @@ fn atomic_write(path: &Path, content: &str) -> Result<()> {
 }
 
 fn validate_profile(profile: &Profile) -> Result<()> {
-    let mut enabled_per_name: HashMap<&str, usize> = HashMap::new();
-    for screen in &profile.screens {
-        if screen.enabled {
-            *enabled_per_name.entry(screen.id.as_str()).or_insert(0) += 1;
-        }
+    if profile.screens.is_empty() {
+        anyhow::bail!("Profile '{}' does not contain any outputs.", profile.name);
     }
 
-    if let Some((name, count)) = enabled_per_name.into_iter().find(|(_, count)| *count > 1) {
-        anyhow::bail!(
-            "Profile '{}' enables '{}' {} times. Kanshi cannot enable the same name twice.",
-            profile.name,
-            name,
-            count
-        );
-    }
-
-    Ok(())
+    crate::mirror::validate(profile)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mirror_profile() -> Profile {
+        let mut profile = parse_profiles(
+            "profile \"Mirror\" {\n\
+             output eDP-1 enable mode 3840x2400@120Hz position 100,200 scale 2\n\
+             output HDMI-A-1 enable mode 1920x1080@60Hz position 0,0 scale 1\n\
+             }\n",
+        )
+        .unwrap()
+        .remove(0);
+        profile.screens[1].mirror = true;
+        profile.screens[1].mirror_target = Some(profile.screens[0].screen_identifier());
+        profile
+    }
+
+    #[test]
+    fn mirror_uses_separate_output_without_changing_laptop_geometry() {
+        let profile = mirror_profile();
+        let generated = generate_profile(&profile);
+        let applied = parse_profiles(&generated).unwrap().remove(0);
+        let source = &applied.screens[0];
+        let mirror = &applied.screens[1];
+        assert_eq!(source.scale, 2.0);
+        assert_eq!((source.pos_x, source.pos_y), (100, 200));
+        assert_eq!(mirror.scale, 1.0);
+        assert_eq!((mirror.pos_x, mirror.pos_y), (2060, 200));
+        assert!(mirror.mirror);
+        assert_eq!(mirror.mirror_target, profile.screens[1].mirror_target);
+        assert!(
+            generated.contains(
+                crate::mirror::config_hook(
+                    &std::env::current_exe().unwrap(),
+                    &kanshi_config_path().unwrap(),
+                    &profile.name,
+                )
+                .trim()
+            )
+        );
+    }
+
+    #[test]
+    fn mirror_outputs_never_overlap_source_for_rotations_and_scales() {
+        fn dimensions(screen: &ScreenConfig) -> (f64, f64) {
+            let (w, h) = (
+                screen.selected_mode.width as f64,
+                screen.selected_mode.height as f64,
+            );
+            if screen.rotation % 180 == 0 {
+                (w / screen.scale, h / screen.scale)
+            } else {
+                (h / screen.scale, w / screen.scale)
+            }
+        }
+        for source_rotation in [0, 90, 180, 270] {
+            for mirror_rotation in [0, 90, 180, 270] {
+                for source_scale in [1.0, 1.333, 2.0, 2.225] {
+                    for (width, height) in [(1920, 1080), (2560, 1600), (1080, 1920)] {
+                        let mut profile = mirror_profile();
+                        profile.screens[0].rotation = source_rotation;
+                        profile.screens[0].scale = source_scale;
+                        profile.screens[0].pos_x = -1500;
+                        profile.screens[0].pos_y = -400;
+                        profile.screens[1].rotation = mirror_rotation;
+                        profile.screens[1].selected_mode.width = width;
+                        profile.screens[1].selected_mode.height = height;
+                        let applied = parse_profiles(&generate_profile(&profile))
+                            .unwrap()
+                            .remove(0);
+                        let source = &applied.screens[0];
+                        let mirror = &applied.screens[1];
+                        let (sw, _) = dimensions(source);
+                        assert!(mirror.pos_x as f64 >= source.pos_x as f64 + sw);
+                        assert_eq!(mirror.pos_y, source.pos_y);
+                        assert_eq!(source.scale, source_scale);
+                        assert_eq!(source.rotation, source_rotation);
+                        assert_eq!(mirror.rotation, mirror_rotation);
+                        assert_eq!(mirror.scale, profile.screens[1].scale);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn saved_profile_precedes_competing_profiles_and_includes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kanshiui");
+        let original = "output DP-1 alias $desk\ninclude other.conf\nprofile \"Old\" {\n  output DP-1 enable mode 1920x1080@60Hz\n}\nprofile \"Edited\" {\n  output DP-1 enable mode 1920x1080@60Hz\n}\n";
+        fs::write(&path, original).unwrap();
+        let mut profile = parse_profiles(original).unwrap().remove(1);
+        profile.screens[0].scale = 2.0;
+        upsert_profile(&path, &profile).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(crate::mirror::config_hook(
+            &std::env::current_exe().unwrap(), &path, &profile.name,
+        ).trim()));
+        assert!(saved.starts_with("output DP-1 alias $desk\nprofile \"Edited\""));
+        assert!(
+            saved.find("profile \"Edited\"").unwrap() < saved.find("include other.conf").unwrap()
+        );
+        assert!(saved.contains("profile \"Old\""));
+        let profiles = parse_profiles(&saved).unwrap();
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0].name, "Edited");
+        assert_eq!(profiles[0].screens[0].scale, 2.0);
+        let backups: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p != &path)
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), original);
+    }
+
+    #[test]
+    fn save_removes_duplicate_definitions_and_preserves_unnamed_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kanshiui");
+        let original = "profile {\n output DP-1 enable\n}\nprofile \"Edited\" {\n output DP-1 enable\n}\nprofile \"Edited\" {\n output DP-1 disable\n}\n";
+        fs::write(&path, original).unwrap();
+        let profile = parse_profiles(original).unwrap().remove(0);
+        upsert_profile(&path, &profile).unwrap();
+        let saved = fs::read_to_string(path).unwrap();
+        assert!(saved.starts_with("profile \"Edited\""));
+        assert_eq!(saved.matches("profile \"Edited\"").count(), 1);
+        assert!(saved.contains("profile {\n output DP-1 enable\n}"));
+    }
 
     #[test]
     fn parses_inline_profile() {
@@ -802,8 +848,22 @@ profile "Office"{
             raw_range: None,
         };
         let out = generate_profile(&profile);
-        assert!(out.contains("exec notify-send \"Office\""));
-        assert!(out.contains("output eDP-1 enable mode 1920x1080@60Hz position 0,0 scale 1 transform normal"));
+        assert!(out.contains(crate::mirror::config_exec("notify-send 'Office'").trim()));
+        // Even a non-mirroring profile must retire old mirror windows when
+        // kanshi selects it without restarting the daemon.
+        assert!(
+            out.contains(
+                crate::mirror::config_hook(
+                    &std::env::current_exe().unwrap(),
+                    &kanshi_config_path().unwrap(),
+                    "Office",
+                )
+                .trim()
+            )
+        );
+        assert!(out.contains(
+            "output eDP-1 enable mode 1920x1080@60Hz position 0,0 scale 1 transform normal"
+        ));
     }
 
     #[test]
@@ -833,7 +893,9 @@ profile "Office"{
         let out = generate_profile(&profile);
 
         assert!(out.contains("# kanshiui: screen key='Dell Inc. DELL P2723D 284T1L3||DP-2'"));
-        assert!(out.contains("# kanshiui: screen id='Dell Inc. DELL P2723D 284T1L3' connector='DP-2'"));
+        assert!(
+            out.contains("# kanshiui: screen id='Dell Inc. DELL P2723D 284T1L3' connector='DP-2'")
+        );
         assert!(out.contains("output 'Dell Inc. DELL P2723D 284T1L3' enable mode 2560x1440@59.951Hz position 5120,0 scale 1 transform 270"));
     }
 
@@ -884,14 +946,24 @@ profile "Office"{
 
         assert!(out.contains("# kanshiui: screen key='Dell Inc. DELL P2723D BTKK0N3||DP-3'"));
         assert!(out.contains("# kanshiui: screen key='Dell Inc. DELL P2723D BTKK0N3||DVI-I-2'"));
-        assert!(out.contains("# kanshiui: screen id='Dell Inc. DELL P2723D BTKK0N3' connector='DP-3'"));
-        assert!(out.contains("# kanshiui: screen id='Dell Inc. DELL P2723D BTKK0N3' connector='DVI-I-2'"));
-        assert!(out.contains("output 'Dell Inc. DELL P2723D BTKK0N3' enable mode 2560x1440@59.951Hz"));
+        assert!(
+            out.contains("# kanshiui: screen id='Dell Inc. DELL P2723D BTKK0N3' connector='DP-3'")
+        );
+        assert!(
+            out.contains(
+                "# kanshiui: screen id='Dell Inc. DELL P2723D BTKK0N3' connector='DVI-I-2'"
+            )
+        );
+        assert!(out.contains("output DP-3 enable mode 2560x1440@59.951Hz"));
         assert!(out.contains("output DVI-I-2 disable mode 2560x1440@59.951Hz"));
+
+        let parsed = parse_profiles(&out).expect("generated profile parses");
+        assert_eq!(parsed[0].screens[0].connector_name, "DP-3");
+        assert_eq!(parsed[0].screens[1].connector_name, "DVI-I-2");
     }
 
     #[test]
-    fn validation_rejects_enabling_duplicate_display_names() {
+    fn allows_enabling_duplicate_display_names() {
         let profile = Profile {
             name: "Invalid".to_string(),
             screens: vec![
@@ -933,11 +1005,10 @@ profile "Office"{
             raw_range: None,
         };
 
-        let err = validate_profile(&profile).expect_err("duplicate enabled names must fail");
-        assert!(
-            err.to_string()
-                .contains("cannot enable the same name twice")
-        );
+        validate_profile(&profile).expect("connector selectors make duplicate names valid");
+        let out = generate_profile(&profile);
+        assert!(out.contains("output DP-3 enable"));
+        assert!(out.contains("output DVI-I-2 enable"));
     }
 
     #[test]

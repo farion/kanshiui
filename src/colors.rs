@@ -1,26 +1,25 @@
-use std::collections::HashSet;
-
 use egui::Color32;
 
-// Deterministic palette of background colors that work with white text.
-// Palette chosen for perceptual distinctness while keeping white text readable.
+// Distinct background colors that maintain enough contrast for white text.
+// Keep neighbouring entries in different color families because active outputs
+// are assigned this palette in order.
 const COLOR_PALETTE: [Color32; 16] = [
-    Color32::from_rgb(31, 119, 180),  // blue
-    Color32::from_rgb(255, 65, 54),   // vivid red-orange
-    Color32::from_rgb(44, 160, 44),   // green
-    Color32::from_rgb(214, 39, 40),   // red
-    Color32::from_rgb(148, 103, 189), // purple
-    Color32::from_rgb(0, 150, 136),   // teal
-    Color32::from_rgb(227, 119, 194), // pink
-    Color32::from_rgb(127, 127, 127), // gray
-    Color32::from_rgb(255, 193, 7),   // amber
-    Color32::from_rgb(23, 190, 207),  // cyan
-    Color32::from_rgb(82, 84, 163),   // indigo
-    Color32::from_rgb(255, 102, 0),   // strong orange
-    Color32::from_rgb(0, 102, 204),   // royal blue
-    Color32::from_rgb(102, 51, 153),  // deep violet
-    Color32::from_rgb(46, 125, 50),   // forest green
-    Color32::from_rgb(198, 40, 40),   // deep red
+    Color32::from_rgb(33, 113, 181), // blue
+    Color32::from_rgb(46, 125, 50),  // green
+    Color32::from_rgb(198, 91, 25),  // orange
+    Color32::from_rgb(123, 75, 160), // purple
+    Color32::from_rgb(198, 40, 40),  // red
+    Color32::from_rgb(0, 121, 107),  // teal
+    Color32::from_rgb(121, 85, 72),  // brown
+    Color32::from_rgb(173, 20, 87),  // magenta
+    Color32::from_rgb(53, 91, 153),  // indigo
+    Color32::from_rgb(85, 107, 47),  // olive
+    Color32::from_rgb(0, 105, 125),  // cyan
+    Color32::from_rgb(166, 65, 0),   // dark amber
+    Color32::from_rgb(100, 50, 130), // violet
+    Color32::from_rgb(0, 105, 92),   // dark teal
+    Color32::from_rgb(150, 45, 45),  // dark red
+    Color32::from_rgb(75, 75, 75),   // gray
 ];
 
 pub(crate) fn color_for_id(id: &str) -> Color32 {
@@ -32,23 +31,10 @@ pub(crate) fn color_for_id_among(id: &str, active_ids: &[String]) -> Color32 {
     unique_ids.sort();
     unique_ids.dedup();
 
-    let mut used = HashSet::new();
-    for active_id in unique_ids {
-        let base = stable_hash(&active_id) as usize % COLOR_PALETTE.len();
-        let mut chosen = base;
-        for offset in 0..COLOR_PALETTE.len() {
-            let candidate = (base + offset) % COLOR_PALETTE.len();
-            if !used.contains(&candidate) {
-                chosen = candidate;
-                break;
-            }
-        }
-
+    for (index, active_id) in unique_ids.iter().enumerate() {
         if active_id == id {
-            return COLOR_PALETTE[chosen];
+            return COLOR_PALETTE[index % COLOR_PALETTE.len()];
         }
-
-        used.insert(chosen);
     }
 
     color_for_id(id)
@@ -66,6 +52,7 @@ fn stable_hash(value: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn assigns_unique_colors_for_active_ids_within_palette_size() {
@@ -89,6 +76,22 @@ mod tests {
             "Sharp Corporation 0x1515 Unknown".to_string(),
         ];
 
-        assert_eq!(color_for_id_among(&ids[0], &ids), color_for_id_among(&ids[0], &ids));
+        assert_eq!(
+            color_for_id_among(&ids[0], &ids),
+            color_for_id_among(&ids[0], &ids)
+        );
+    }
+
+    #[test]
+    fn uses_distinct_color_families_before_repeating() {
+        let ids = (0..5)
+            .map(|idx| format!("Device {idx}"))
+            .collect::<Vec<_>>();
+        let colors = ids
+            .iter()
+            .map(|id| color_for_id_among(id, &ids))
+            .collect::<Vec<_>>();
+
+        assert_eq!(colors, COLOR_PALETTE[..5]);
     }
 }

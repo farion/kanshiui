@@ -3,7 +3,7 @@ use hyprland::data::Monitors;
 use hyprland::prelude::HyprData;
 use hyprland::shared::HyprDataVec;
 
-use crate::model::{best_mode, OutputMode, RuntimeOutput, ScreenConfig};
+use crate::model::{OutputMode, RuntimeOutput, ScreenConfig, mode_for_current_layout};
 
 pub fn rescan_outputs() -> Result<Vec<RuntimeOutput>> {
     let monitors = Monitors::get().context("failed to query outputs from hyprland")?;
@@ -22,8 +22,13 @@ pub fn rescan_outputs() -> Result<Vec<RuntimeOutput>> {
             make,
             model,
             serial,
-            active: monitor.dpms_status,
+            active: !monitor.disabled,
             current_scale: monitor.scale as f64,
+            current_mode: modes.first().cloned(),
+            current_rotation: match monitor.transform as u8 {
+                value @ 0..=3 => i32::from(value) * 90,
+                _ => -1,
+            },
             available_modes: modes,
             layout_x: monitor.x,
             layout_y: monitor.y,
@@ -35,18 +40,18 @@ pub fn rescan_outputs() -> Result<Vec<RuntimeOutput>> {
     Ok(result)
 }
 
-pub fn default_screen_from_runtime(output: &RuntimeOutput, index: usize) -> Option<ScreenConfig> {
-    let mode = best_mode(&output.available_modes)?;
+pub fn default_screen_from_runtime(output: &RuntimeOutput, _index: usize) -> Option<ScreenConfig> {
+    let mode = mode_for_current_layout(output)?;
     Some(ScreenConfig {
         id: output.display_id(),
         connector_name: output.connector_name.clone(),
         enabled: output.active,
         selected_mode: mode.clone(),
         available_modes: output.available_modes.clone(),
-        scale: 1.0,
+        scale: output.current_scale,
         rotation: 0,
-        pos_x: (index as i32) * mode.width as i32,
-        pos_y: 0,
+        pos_x: output.layout_x,
+        pos_y: output.layout_y,
         mirror: false,
         mirror_target: None,
     })

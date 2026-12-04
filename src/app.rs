@@ -26,17 +26,23 @@ impl KanshiApp {
             kanshi_config_path().unwrap_or_else(|_| PathBuf::from("~/.config/kanshi/default"));
         let mut app = Self { state, config_path };
         app.refresh_all();
-        // Ensure the kanshi user service references the kanshiui file and is
-        // running. Do this at startup so the service is corrected early.
+        // Prepare the managed service, but do not change displays on startup.
         match crate::kanshi_restart::ensure_kanshi_user_service() {
             Ok(()) => {
                 // no-op
             }
             Err(err) => {
-                app.state.status = format!("Failed to ensure kanshi user service: {err}");
+                app.report_error(format!("Failed to ensure kanshi user service: {err:#}"));
             }
         }
         app
+    }
+
+    pub fn report_error(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        eprintln!("kanshi: {message}");
+        self.state.status = message.clone();
+        self.state.error_dialog = Some(message);
     }
 
     pub fn refresh_all(&mut self) {
@@ -49,8 +55,10 @@ impl KanshiApp {
                 self.state.connected_outputs = outputs;
             }
             Err(err) => {
-                self.state.status =
-                    format!("Failed to scan {} outputs: {err}", compositor_label());
+                self.report_error(format!(
+                    "Failed to scan {} outputs: {err:#}",
+                    compositor_label()
+                ));
                 return;
             }
         }
@@ -65,7 +73,7 @@ impl KanshiApp {
                 }
             }
             Err(err) => {
-                self.state.status = format!("Failed to load kanshi config: {err}");
+                self.report_error(format!("Failed to load kanshi config: {err:#}"));
                 self.state.profiles.clear();
             }
         }
@@ -118,61 +126,112 @@ impl KanshiApp {
 
     pub fn save_current_profile(&mut self) {
         if self.state.current_profile_read_only {
-            self.state.status =
-                "Profile is read-only because it does not match current hardware".to_string();
+            self.report_error("Profile is read-only because it does not match current hardware");
             return;
         }
 
         let mut profile = if let Some(profile) = self.state.current_profile.clone() {
             profile
         } else {
-            self.state.status = "No profile in editor".to_string();
+            self.report_error("No profile in editor");
             return;
         };
 
         if self.state.current_profile_name.trim().is_empty() {
-            self.state.status = "Please provide a profile name".to_string();
+            self.report_error("Please provide a profile name");
             return;
         }
 
         profile.name = self.state.current_profile_name.trim().to_string();
+        if let Err(err) = crate::mirror::preflight(&profile) {
+            eprintln!("kanshi: cannot apply profile: {err:#}");
+            self.report_error(format!("Cannot apply profile: {err:#}"));
+            return;
+        }
 
         // NOTE: alignment to 0,0 is now a user action (button) and is not
         // applied automatically on save.
 
         // Read previous contents before we overwrite the file so we can restore
         // them if the user rejects the changes.
-        let prev = std::fs::read_to_string(&self.config_path).ok();
+        let prev = match std::fs::read_to_string(&self.config_path) {
+            Ok(contents) if !contents.trim().is_empty() => contents,
+            Ok(_) => crate::kanshi_config::generate_profile(
+                &self.default_profile("Previous layout".to_string()),
+            ),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                crate::kanshi_config::generate_profile(
+                    &self.default_profile("Previous layout".to_string()),
+                )
+            }
+            Err(err) => {
+                self.report_error(format!("Cannot back up current configuration: {err:#}"));
+                return;
+            }
+        };
 
         match upsert_profile(&self.config_path, &profile) {
             Ok(()) => {
-                self.state.previous_config_contents = prev;
+                self.state.previous_config_contents = Some(prev);
 
                 // Start confirmation window unconditionally after save.
                 self.state.pending_confirmation = true;
-                self.state.confirm_deadline =
-                    Some(Instant::now() + std::time::Duration::from_secs(10));
+                self.state.confirmation_warning = None;
 
                 // Try to restart kanshi to apply the new config; report any
                 // error but keep the confirmation dialog active so the user can
                 // revert if needed.
-                match restart_kanshi() {
+                match restart_kanshi().and_then(|()| crate::mirror::verify_running(&profile)) {
                     Ok(()) => {
-                        if !self.state.current_profile_name.trim().is_empty() {
-                            notify_profile(self.state.current_profile_name.trim());
+                        match crate::output_backend::verify_applied_profile(&profile) {
+                            Ok(()) => {
+                                notify_profile(&profile.name);
+                                self.state.status =
+                                    format!("Applied profile '{}' (confirming...)", profile.name);
+                            }
+                            Err(err) => {
+                                // IPC can differ from requested settings (rounding,
+                                // driver mode selection, mirror layouts). Do not
+                                // undo a working layout before the user can see
+                                // and confirm it. Only a failed daemon restart is
+                                // an immediate rollback; verification is advisory.
+                                eprintln!("kanshi: verification warning: {err:#}");
+                                self.state.confirmation_warning = Some(format!("{err:#}"));
+                                self.state.status = format!(
+                                    "Profile '{}' started, but verification differs: {err:#}. Confirm if the layout is correct; otherwise it will revert.",
+                                    profile.name
+                                );
+                            }
                         }
-                        self.state.status = format!(
-                            "Applied profile '{}' and restarted kanshi (confirming...)",
-                            self.state.current_profile_name.trim()
-                        );
                     }
                     Err(err) => {
-                        self.state.status = format!(
-                            "Saved profile '{}' but failed to restart kanshi: {err} (confirming...)",
-                            profile.name
+                        eprintln!(
+                            "kanshi: profile activation failed, restoring previous configuration: {err:#}"
                         );
+                        self.state.pending_confirmation = false;
+                        self.state.confirm_deadline = None;
+                        let previous = self.state.previous_config_contents.take().unwrap();
+                        let restore =
+                            crate::kanshi_config::replace_config(&self.config_path, &previous)
+                                .and_then(|()| restart_kanshi());
+                        let message = match restore {
+                            Ok(()) => format!(
+                                "Could not apply profile '{}': {err:#}. Previous configuration restored.",
+                                profile.name
+                            ),
+                            Err(restore_err) => format!(
+                                "Could not apply profile '{}': {err:#}. Restore also failed: {restore_err:#}",
+                                profile.name
+                            ),
+                        };
+                        self.report_error(message);
+                        return;
                     }
                 }
+                // Give the user the full confirmation period after applying
+                // and verifying, not while waiting for the daemon.
+                self.state.confirm_deadline =
+                    Some(Instant::now() + std::time::Duration::from_secs(10));
 
                 // Update in-memory profiles to reflect the saved profile so
                 // UI-only metadata (like mirroring) is preserved until the
@@ -192,45 +251,44 @@ impl KanshiApp {
                 self.state.current_profile = Some(profile);
             }
             Err(err) => {
-                self.state.status = format!("Save failed: {err}");
+                self.report_error(format!("Save failed: {err:#}"));
             }
         }
     }
 
     pub fn apply_current_profile(&mut self) {
         if self.state.current_profile_read_only {
-            self.state.status =
-                "Profile is read-only because it does not match current hardware".to_string();
+            self.report_error("Profile is read-only because it does not match current hardware");
             return;
         }
 
         self.save_current_profile();
-        if self.state.status.starts_with("Save failed")
-            || self.state.status == "Please provide a profile name"
-        {
-            return;
-        }
+    }
 
-        // Restart kanshi and enter a confirmation window where the user must
-        // accept the changes. If they don't within 10s or explicitly reject,
-        // restore previous config.
-        match restart_kanshi() {
+    pub fn revert_pending_configuration(&mut self, timed_out: bool) {
+        self.state.pending_confirmation = false;
+        self.state.confirmation_warning = None;
+        self.state.confirm_deadline = None;
+        let Some(previous) = self.state.previous_config_contents.take() else {
+            return;
+        };
+        match crate::kanshi_config::replace_config(&self.config_path, &previous)
+            .and_then(|()| restart_kanshi())
+        {
             Ok(()) => {
-                if !self.state.current_profile_name.trim().is_empty() {
-                    notify_profile(self.state.current_profile_name.trim());
+                self.refresh_all();
+                self.state.status = if timed_out {
+                    "Confirmation timeout — previous configuration restored"
+                } else {
+                    "Previous configuration restored"
                 }
-                self.state.status = format!(
-                    "Applied profile '{}' and restarted kanshi (confirming...)",
-                    self.state.current_profile_name.trim()
-                );
-                // start confirmation countdown
-                self.state.pending_confirmation = true;
-                self.state.confirm_deadline =
-                    Some(Instant::now() + std::time::Duration::from_secs(10));
-                // leave previous_config_contents as set by save_current_profile
+                .to_string();
             }
             Err(err) => {
-                self.state.status = format!("Profile saved but failed to restart kanshi: {err}");
+                self.state.previous_config_contents = Some(previous);
+                self.report_error(format!(
+                    "Could not restore the previous configuration: {err:#}"
+                ));
             }
         }
     }
@@ -276,7 +334,7 @@ impl KanshiApp {
             let pids = spawn_identify_overlays(&self.state.connected_outputs);
             self.state.identify_overlay_pids = pids.clone();
             if pids.is_empty() {
-                self.state.status = "Failed to spawn identify overlays".to_string();
+                self.report_error("Failed to spawn identify overlays");
             } else {
                 self.state.status = format!(
                     "Screen identification overlays enabled ({} windows)",
@@ -355,5 +413,40 @@ impl eframe::App for KanshiApp {
 impl Drop for KanshiApp {
     fn drop(&mut self) {
         kill_identify_overlays(&mut self.state.identify_overlay_pids);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app() -> KanshiApp {
+        KanshiApp {
+            state: AppState::default(),
+            config_path: PathBuf::from("unused-test-config"),
+        }
+    }
+
+    #[test]
+    fn errors_open_a_persistent_dialog_with_full_details() {
+        let mut app = app();
+        let message = "Could not apply profile.\nMirror failed.\nPrevious configuration restored.";
+        app.report_error(message);
+        assert_eq!(app.state.error_dialog.as_deref(), Some(message));
+        assert_eq!(app.state.status, message);
+        // Routine status updates must not dismiss or overwrite the error.
+        app.state.status = "Ready".into();
+        assert_eq!(app.state.error_dialog.as_deref(), Some(message));
+    }
+
+    #[test]
+    fn applying_without_a_profile_opens_error_dialog() {
+        let mut app = app();
+        app.apply_current_profile();
+        assert_eq!(
+            app.state.error_dialog.as_deref(),
+            Some("No profile in editor")
+        );
+        assert!(!app.state.pending_confirmation);
     }
 }

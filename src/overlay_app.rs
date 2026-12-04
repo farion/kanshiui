@@ -32,7 +32,7 @@ impl eframe::App for IdentifyOverlayApp {
                 ui.painter().rect_stroke(
                     rect,
                     0.0,
-                    Stroke::new(2.0, Color32::from_rgb(113, 181, 255)),
+                    Stroke::new(2.0_f32, Color32::from_rgb(113, 181, 255)),
                     StrokeKind::Outside,
                 );
 

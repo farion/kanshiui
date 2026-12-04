@@ -2,6 +2,7 @@
 name = "KanshiUI"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
 license = "GPL-3.0-or-later"
 description = "A small UI for kanshi"
 authors = ["Frieder Reinhold <reinhold@trigon-media.com>"]
@@ -18,3 +19,6 @@ regex = "1"
 hyprland = "0.4.0-beta.3"
 swayipc = "3"
 tempfile = "3"
+
+[dev-dependencies]
+serde_json = "1"

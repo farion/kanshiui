@@ -12,6 +12,7 @@ dependencies = [
  "egui",
  "hyprland",
  "regex",
+ "serde_json",
  "swayipc",
  "tempfile",
 ]

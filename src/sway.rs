@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use swayipc::{Connection, Mode as SwayMode};
 
-use crate::model::{best_mode, OutputMode, RuntimeOutput, ScreenConfig};
+use crate::model::{OutputMode, RuntimeOutput, ScreenConfig, mode_for_current_layout};
 
 pub fn rescan_outputs() -> Result<Vec<RuntimeOutput>> {
     let mut conn = Connection::new().context("failed to connect to sway IPC")?;
@@ -11,7 +11,6 @@ pub fn rescan_outputs() -> Result<Vec<RuntimeOutput>> {
 
     let mut result = Vec::new();
     for output in outputs {
-
         let modes = output
             .modes
             .iter()
@@ -25,6 +24,14 @@ pub fn rescan_outputs() -> Result<Vec<RuntimeOutput>> {
             serial: non_empty(output.serial),
             active: output.active,
             current_scale: output.scale.unwrap_or(1.0),
+            current_mode: output.current_mode.as_ref().map(sway_mode_to_mode),
+            current_rotation: match output.transform.as_deref() {
+                Some("normal") | None => 0,
+                Some("90") => 90,
+                Some("180") => 180,
+                Some("270") => 270,
+                _ => -1,
+            },
             available_modes: modes,
             layout_x: output.rect.x,
             layout_y: output.rect.y,
@@ -35,18 +42,18 @@ pub fn rescan_outputs() -> Result<Vec<RuntimeOutput>> {
     Ok(result)
 }
 
-pub fn default_screen_from_runtime(output: &RuntimeOutput, index: usize) -> Option<ScreenConfig> {
-    let mode = best_mode(&output.available_modes)?;
+pub fn default_screen_from_runtime(output: &RuntimeOutput, _index: usize) -> Option<ScreenConfig> {
+    let mode = mode_for_current_layout(output)?;
     Some(ScreenConfig {
         id: output.display_id(),
         connector_name: output.connector_name.clone(),
         enabled: output.active,
         selected_mode: mode.clone(),
         available_modes: output.available_modes.clone(),
-        scale: 1.0,
+        scale: output.current_scale,
         rotation: 0,
-        pos_x: (index as i32) * mode.width as i32,
-        pos_y: 0,
+        pos_x: output.layout_x,
+        pos_y: output.layout_y,
         mirror: false,
         mirror_target: None,
     })

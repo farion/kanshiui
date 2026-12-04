@@ -4,11 +4,12 @@ mod compositor;
 mod hyprland;
 mod kanshi_config;
 mod kanshi_restart;
+mod mirror;
 mod model;
 mod notify;
+mod output_backend;
 mod overlay;
 mod overlay_app;
-mod output_backend;
 mod sway;
 mod ui;
 
@@ -42,6 +43,20 @@ fn parse_color_arg(value: Option<String>) -> Option<Color32> {
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--sync-mirrors") {
+        let result = (|| -> anyhow::Result<()> {
+            let config = arg_value(&args, "--config")
+                .ok_or_else(|| anyhow::anyhow!("--config is required"))?;
+            let profile = arg_value(&args, "--profile")
+                .ok_or_else(|| anyhow::anyhow!("--profile is required"))?;
+            crate::mirror::sync_from_config(std::path::Path::new(&config), &profile)
+        })();
+        if let Err(err) = result {
+            eprintln!("kanshi: mirror setup failed: {err:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--identify-overlay") {
         let x = arg_value(&args, "--x")
             .and_then(|v| v.parse::<f32>().ok())
@@ -49,8 +64,8 @@ fn main() -> eframe::Result<()> {
         let y = arg_value(&args, "--y")
             .and_then(|v| v.parse::<f32>().ok())
             .unwrap_or(0.0);
-        let display_name = arg_value(&args, "--display-name")
-            .unwrap_or_else(|| "Unknown Display".to_string());
+        let display_name =
+            arg_value(&args, "--display-name").unwrap_or_else(|| "Unknown Display".to_string());
         let payload = OverlayPayload {
             connector: arg_value(&args, "--connector").unwrap_or_else(|| "unknown".to_string()),
             color: parse_color_arg(arg_value(&args, "--color-rgb"))
@@ -80,7 +95,10 @@ fn main() -> eframe::Result<()> {
         );
     }
 
-    let options = eframe::NativeOptions::default();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_app_id(crate::mirror::UI_APP_ID),
+        ..Default::default()
+    };
     eframe::run_native(
         "KanshiUI",
         options,

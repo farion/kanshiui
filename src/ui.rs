@@ -5,13 +5,200 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2}
 
 use crate::app::KanshiApp;
 use crate::colors::color_for_id_among;
-use crate::model::{trim_float, OutputMode, ScreenConfig};
-use std::collections::hash_map::DefaultHasher;
+use crate::model::{OutputMode, ScreenConfig, trim_float};
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 const CANVAS_MARGIN: f32 = 24.0;
 const PIXELS_PER_MODE_PIXEL: f32 = 0.12;
+
+fn mirror_destinations(screens: &[ScreenConfig], source: &ScreenConfig) -> Vec<usize> {
+    if !source.enabled || source.mirror {
+        return Vec::new();
+    }
+    let key = source.screen_identifier();
+    screens
+        .iter()
+        .enumerate()
+        .filter_map(|(index, screen)| {
+            (screen.enabled && screen.mirror && screen.mirror_target.as_deref() == Some(&key))
+                .then_some(index)
+        })
+        .collect()
+}
+
+fn mirror_drop_target(
+    screens: &[ScreenConfig],
+    visible: &[usize],
+    rects: &[Rect],
+    dragging: usize,
+    pointer: Pos2,
+) -> Option<usize> {
+    // A source already feeding other mirrors cannot itself become a mirror.
+    if !mirror_destinations(screens, &screens[dragging]).is_empty() {
+        return None;
+    }
+    mirror_geometry_target(screens, visible, rects, dragging, pointer)
+}
+
+fn mirror_geometry_target(
+    screens: &[ScreenConfig],
+    visible: &[usize],
+    rects: &[Rect],
+    dragging: usize,
+    pointer: Pos2,
+) -> Option<usize> {
+    visible.iter().zip(rects).rev().find_map(|(&index, rect)| {
+        let screen = &screens[index];
+        let inset = Vec2::new(rect.width() * 0.2, rect.height() * 0.2);
+        (index != dragging
+            && screen.enabled
+            && !screen.mirror
+            && rect.shrink2(inset).contains(pointer))
+        .then_some(index)
+    })
+}
+
+fn set_mirror_target(screens: &mut [ScreenConfig], dragging: usize, target: usize) {
+    let target_key = screens[target].screen_identifier();
+    screens[dragging].mirror = true;
+    screens[dragging].mirror_target = Some(target_key);
+}
+
+fn detach_mirror(
+    screen: &mut ScreenConfig,
+    pointer: Pos2,
+    canvas: Rect,
+    origin_x: i32,
+    origin_y: i32,
+) {
+    let size = screen_rect_from_config(screen, canvas, origin_x, origin_y).size();
+    screen.pos_x = ((pointer.x - size.x / 2.0 - canvas.left() - CANVAS_MARGIN)
+        / PIXELS_PER_MODE_PIXEL
+        + origin_x as f32)
+        .round() as i32;
+    screen.pos_y = ((pointer.y - size.y / 2.0 - canvas.top() - CANVAS_MARGIN)
+        / PIXELS_PER_MODE_PIXEL
+        + origin_y as f32)
+        .round() as i32;
+    screen.mirror = false;
+    screen.mirror_target = None;
+}
+
+struct MirrorBadgeLayout {
+    text_rect: Rect,
+    footer: Rect,
+    slots: Vec<Rect>,
+    shown_destinations: usize,
+}
+
+fn mirror_badge_layout(rect: Rect, count: usize) -> MirrorBadgeLayout {
+    let footer_height = (rect.height() * 0.4).min(52.0);
+    let footer = Rect::from_min_max(
+        Pos2::new(rect.left(), rect.bottom() - footer_height),
+        rect.max,
+    );
+    let padding = 6.0_f32.min(rect.width() / 4.0).min(footer_height / 4.0);
+    let width = (rect.width() - 2.0 * padding).max(0.0);
+    let capacity = ((width + 6.0) / 70.0).floor().max(1.0) as usize;
+    let slot_count = count.min(capacity);
+    let shown_destinations = if count > capacity {
+        capacity - 1
+    } else {
+        count
+    };
+    let slot_width = 64.0_f32.min(width);
+    let slot_height = (footer_height - 2.0 * padding).min(30.0);
+    let total_width = slot_count as f32 * slot_width + slot_count.saturating_sub(1) as f32 * 6.0;
+    let left = rect.right() - padding - total_width;
+    let slots = (0..slot_count)
+        .map(|i| {
+            Rect::from_min_size(
+                Pos2::new(
+                    left + i as f32 * (slot_width + 6.0),
+                    rect.bottom() - padding - slot_height,
+                ),
+                Vec2::new(slot_width, slot_height),
+            )
+        })
+        .collect();
+    MirrorBadgeLayout {
+        text_rect: Rect::from_min_max(rect.min, Pos2::new(rect.right(), footer.top())),
+        footer,
+        slots,
+        shown_destinations,
+    }
+}
+
+fn paint_mirror_badges(
+    painter: &egui::Painter,
+    layout: &MirrorBadgeLayout,
+    destinations: &[&ScreenConfig],
+    color_ids: &[String],
+) {
+    painter.rect_filled(layout.footer, 0.0, Color32::from_black_alpha(65));
+    if layout.footer.height() >= 44.0 && layout.footer.width() >= 84.0 {
+        painter.text(
+            layout.footer.left_top() + Vec2::new(6.0, 3.0),
+            Align2::LEFT_TOP,
+            "Spiegelt auf",
+            FontId::proportional(10.0),
+            Color32::WHITE,
+        );
+    }
+    for (index, rect) in layout.slots.iter().enumerate() {
+        let (label, color) = if index < layout.shown_destinations {
+            let screen = destinations[index];
+            (
+                screen.connector_name.clone(),
+                color_for_id_among(&screen.screen_identifier(), color_ids),
+            )
+        } else {
+            (
+                format!("+{}", destinations.len() - layout.shown_destinations),
+                Color32::from_gray(70),
+            )
+        };
+        let stand_height = (rect.height() * 0.18).min(5.0);
+        let display = Rect::from_min_max(
+            rect.min,
+            Pos2::new(rect.right(), rect.bottom() - stand_height),
+        );
+        painter.rect_filled(display, 2.0, color);
+        painter.rect_stroke(
+            display,
+            2.0,
+            Stroke::new(1.0_f32, Color32::WHITE),
+            StrokeKind::Inside,
+        );
+        painter.line_segment(
+            [
+                display.center_bottom(),
+                Pos2::new(display.center().x, rect.bottom()),
+            ],
+            Stroke::new(1.0_f32, Color32::WHITE),
+        );
+        painter.line_segment(
+            [
+                Pos2::new(rect.center().x - rect.width() * 0.15, rect.bottom()),
+                Pos2::new(rect.center().x + rect.width() * 0.15, rect.bottom()),
+            ],
+            Stroke::new(1.0_f32, Color32::WHITE),
+        );
+        if display.width() >= 28.0 && display.height() >= 12.0 {
+            painter
+                .with_clip_rect(display.shrink(2.0).intersect(painter.clip_rect()))
+                .text(
+                    display.center(),
+                    Align2::CENTER_CENTER,
+                    label,
+                    FontId::proportional(10.0),
+                    Color32::WHITE,
+                );
+        }
+    }
+}
 
 pub fn render_main_ui(app: &mut KanshiApp, ctx: &egui::Context) {
     egui::TopBottomPanel::bottom("bottom_bar").show(ctx, |ui| {
@@ -178,8 +365,10 @@ pub fn render_main_ui(app: &mut KanshiApp, ctx: &egui::Context) {
                             ui.add_enabled_ui(!app.state.current_profile_read_only, |ui| {
                                 ui.horizontal(|ui| {
                                     // Left color bar spanning the whole card height
-                                    let left_color =
-                                        color_for_id_among(&screen.screen_identifier(), &active_color_ids);
+                                    let left_color = color_for_id_among(
+                                        &screen.screen_identifier(),
+                                        &active_color_ids,
+                                    );
                                     let (bar_rect, _resp) = ui.allocate_exact_size(
                                         Vec2::new(8.0, box_height),
                                         Sense::hover(),
@@ -216,28 +405,55 @@ pub fn render_main_ui(app: &mut KanshiApp, ctx: &egui::Context) {
                                                 // Rotation
                                                 ui.label("Rotation");
                                                 ui.add_enabled_ui(screen.enabled, |ui| {
-                                                    egui::ComboBox::from_id_salt(format!("rotation-{}", uid))
-                                                        .selected_text(match screen.rotation {
-                                                            0 => "0°",
-                                                            90 => "90°",
-                                                            180 => "180°",
-                                                            270 => "270°",
-                                                            _ => "0°",
-                                                        })
-                                                        .show_ui(ui, |ui| {
-                                                            if ui.selectable_label(screen.rotation == 0, "0°").clicked() {
-                                                                screen.rotation = 0;
-                                                            }
-                                                            if ui.selectable_label(screen.rotation == 90, "90°").clicked() {
-                                                                screen.rotation = 90;
-                                                            }
-                                                            if ui.selectable_label(screen.rotation == 180, "180°").clicked() {
-                                                                screen.rotation = 180;
-                                                            }
-                                                            if ui.selectable_label(screen.rotation == 270, "270°").clicked() {
-                                                                screen.rotation = 270;
-                                                            }
-                                                        });
+                                                    egui::ComboBox::from_id_salt(format!(
+                                                        "rotation-{}",
+                                                        uid
+                                                    ))
+                                                    .selected_text(match screen.rotation {
+                                                        0 => "0°",
+                                                        90 => "90°",
+                                                        180 => "180°",
+                                                        270 => "270°",
+                                                        _ => "0°",
+                                                    })
+                                                    .show_ui(ui, |ui| {
+                                                        if ui
+                                                            .selectable_label(
+                                                                screen.rotation == 0,
+                                                                "0°",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            screen.rotation = 0;
+                                                        }
+                                                        if ui
+                                                            .selectable_label(
+                                                                screen.rotation == 90,
+                                                                "90°",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            screen.rotation = 90;
+                                                        }
+                                                        if ui
+                                                            .selectable_label(
+                                                                screen.rotation == 180,
+                                                                "180°",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            screen.rotation = 180;
+                                                        }
+                                                        if ui
+                                                            .selectable_label(
+                                                                screen.rotation == 270,
+                                                                "270°",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            screen.rotation = 270;
+                                                        }
+                                                    });
                                                 });
                                                 ui.end_row();
 
@@ -258,8 +474,14 @@ pub fn render_main_ui(app: &mut KanshiApp, ctx: &egui::Context) {
                                                         let modes = runtime_modes
                                                             .get(&screen.connector_name)
                                                             .cloned()
-                                                            .or_else(|| runtime_modes.get(&screen.id).cloned())
-                                                            .unwrap_or_else(|| screen.available_modes.clone());
+                                                            .or_else(|| {
+                                                                runtime_modes
+                                                                    .get(&screen.id)
+                                                                    .cloned()
+                                                            })
+                                                            .unwrap_or_else(|| {
+                                                                screen.available_modes.clone()
+                                                            });
                                                         for mode in modes {
                                                             let selected =
                                                                 mode == screen.selected_mode;
@@ -287,10 +509,10 @@ pub fn render_main_ui(app: &mut KanshiApp, ctx: &egui::Context) {
                                                 let prev_mirror = screen.mirror;
                                                 let candidates = &candidate_lists[idx];
                                                 // Ensure current target is valid
-                                                if let Some(ref t) = screen.mirror_target {
-                                                    if !candidates.contains(t) {
-                                                        screen.mirror_target = None;
-                                                    }
+                                                if let Some(ref t) = screen.mirror_target
+                                                    && !candidates.contains(t)
+                                                {
+                                                    screen.mirror_target = None;
                                                 }
                                                 let selected_text = screen
                                                     .mirror_target
@@ -377,85 +599,8 @@ pub fn render_main_ui(app: &mut KanshiApp, ctx: &egui::Context) {
 
     // Status bar removed
 
-    // Confirmation modal: when a profile is applied we show a modal dialog with
-    // a 10-second countdown asking the user to confirm the change. If the
-    // deadline passes or the user clicks "No" we restore the previous config.
     if app.state.pending_confirmation {
-        // calculate remaining seconds
-        let now = Instant::now();
-        let remaining = app
-            .state
-            .confirm_deadline
-            .map(|d| d.saturating_duration_since(now).as_secs())
-            .unwrap_or(0);
-
-        egui::Window::new("Confirm configuration")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                // Top margin for visual separation from the window title
-                // keep small to avoid overly-tall dialogs
-                ui.add_space(8.0);
-                ui.label(format!("Works as expected? Reset in {}s", remaining));
-                ui.horizontal_centered(|ui| {
-                    if ui
-                        .add_sized([160.0, 40.0], egui::Button::new("Yes"))
-                        .clicked()
-                    {
-                        // confirm: stop pending confirmation
-                        app.state.pending_confirmation = false;
-                        app.state.confirm_deadline = None;
-                        app.state.previous_config_contents = None;
-                        app.state.status = format!(
-                            "Profile '{}' confirmed",
-                            app.state.current_profile_name.trim()
-                        );
-                    }
-                    ui.add_space(8.0);
-                    if ui
-                        .add_sized([160.0, 40.0], egui::Button::new("No"))
-                        .clicked()
-                    {
-                        // reject and restore previous config
-                        app.state.pending_confirmation = false;
-                        app.state.confirm_deadline = None;
-                        if let Some(prev) = app.state.previous_config_contents.take() {
-                            if let Err(err) =
-                                crate::kanshi_config::replace_config(&app.config_path, &prev)
-                            {
-                                app.state.status =
-                                    format!("Failed to restore previous config: {err}");
-                            } else {
-                                app.state.status = "Previous configuration restored".to_string();
-                                // re-load profiles from restored file
-                                app.refresh_all();
-                                // try to restart kanshi again to apply restored config
-                                let _ = crate::kanshi_restart::restart_kanshi();
-                            }
-                        }
-                    }
-                });
-            });
-
-        // If countdown expired, treat as rejection
-        if remaining == 0 {
-            app.state.pending_confirmation = false;
-            app.state.confirm_deadline = None;
-            if let Some(prev) = app.state.previous_config_contents.take() {
-                if let Err(err) = crate::kanshi_config::replace_config(&app.config_path, &prev) {
-                    app.state.status = format!("Failed to restore previous config: {err}");
-                } else {
-                    app.state.status =
-                        "Confirmation timeout — previous configuration restored".to_string();
-                    app.refresh_all();
-                    let _ = crate::kanshi_restart::restart_kanshi();
-                }
-            }
-        } else {
-            // request repaint so the countdown updates
-            ctx.request_repaint();
-        }
+        render_confirmation_dialog(app, ctx);
     }
 
     // First-run informational dialog when using a dedicated kanshiui file.
@@ -494,6 +639,262 @@ pub fn render_main_ui(app: &mut KanshiApp, ctx: &egui::Context) {
             });
         }
     });
+
+    if let Some(message) = app.state.error_dialog.clone() {
+        let mut dismiss = false;
+        egui::Modal::new(egui::Id::new("error_dialog")).show(ctx, |ui| {
+            let width = (ctx.screen_rect().width() - 64.0).clamp(160.0, 640.0);
+            ui.set_width(width);
+            ui.heading(egui::RichText::new("Fehler").color(ui.visuals().error_fg_color));
+            ui.add_space(12.0);
+            egui::ScrollArea::vertical()
+                .max_height((ctx.screen_rect().height() * 0.6).max(80.0))
+                .show(ui, |ui| {
+                    ui.add(egui::Label::new(&message).wrap().selectable(true));
+                });
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                if ui.button("Details kopieren").clicked() {
+                    ui.ctx().copy_text(message.clone());
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    dismiss = ui
+                        .add_sized([100.0, 36.0], egui::Button::new("OK"))
+                        .clicked();
+                });
+            });
+        });
+        if dismiss {
+            app.state.error_dialog = None;
+        }
+    }
+}
+
+struct ConfirmationDisplay {
+    heading: String,
+    details: String,
+    tooltip: String,
+}
+
+fn confirmation_displays(profile: &crate::model::Profile) -> Vec<ConfirmationDisplay> {
+    profile
+        .screens
+        .iter()
+        .map(|screen| {
+            let source = screen.mirror_target.as_ref().and_then(|key| {
+                profile
+                    .screens
+                    .iter()
+                    .find(|source| source.screen_identifier() == *key)
+            });
+            let heading = if screen.enabled && screen.mirror {
+                format!(
+                    "{} ← {}",
+                    screen.connector_name,
+                    source.map_or("?", |source| source.connector_name.as_str())
+                )
+            } else {
+                screen.connector_name.clone()
+            };
+            let details = if !screen.enabled {
+                "Disabled".to_string()
+            } else if screen.mirror {
+                format!(
+                    "Mirror · Fit to screen · {} × {}",
+                    screen.selected_mode.width, screen.selected_mode.height
+                )
+            } else {
+                let rotation = if screen.rotation == 0 {
+                    String::new()
+                } else {
+                    format!(" · {}°", screen.rotation)
+                };
+                format!(
+                    "{} × {} · {} Hz · Scale {}{}",
+                    screen.selected_mode.width,
+                    screen.selected_mode.height,
+                    trim_float(screen.selected_mode.refresh_hz),
+                    trim_float(screen.scale),
+                    rotation
+                )
+            };
+            ConfirmationDisplay {
+                heading,
+                details,
+                tooltip: screen.id.clone(),
+            }
+        })
+        .collect()
+}
+
+fn countdown_seconds(remaining: std::time::Duration) -> u64 {
+    remaining
+        .as_secs()
+        .saturating_add(u64::from(remaining.subsec_nanos() != 0))
+}
+
+fn centered_label(ui: &mut egui::Ui, text: egui::RichText) -> egui::Response {
+    ui.add(egui::Label::new(text).wrap().halign(egui::Align::Center))
+}
+
+fn render_confirmation_dialog(app: &mut KanshiApp, ctx: &egui::Context) {
+    let remaining = app
+        .state
+        .confirm_deadline
+        .map_or(std::time::Duration::ZERO, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        });
+    if remaining.is_zero() {
+        app.revert_pending_configuration(true);
+        return;
+    }
+    let mut keep = false;
+    let mut revert = false;
+    let width = (ctx.screen_rect().width() - 88.0).clamp(160.0, 440.0);
+    let frame = egui::Frame::popup(&ctx.style())
+        .inner_margin(20.0)
+        .corner_radius(12.0);
+    egui::Modal::new(egui::Id::new("confirm_configuration"))
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            egui::ScrollArea::vertical()
+                .max_height((ctx.screen_rect().height() - 88.0).max(100.0))
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.vertical_centered(|ui| {
+                        centered_label(
+                            ui,
+                            egui::RichText::new("Keep these display settings?")
+                                .size(24.0)
+                                .strong(),
+                        );
+                        ui.add_space(6.0);
+                        centered_label(
+                            ui,
+                            egui::RichText::new("Check that every display looks correct.")
+                                .size(15.0)
+                                .weak(),
+                        );
+                        ui.add_space(14.0);
+                        centered_label(
+                            ui,
+                            egui::RichText::new(format!("{} s", countdown_seconds(remaining)))
+                                .size(32.0)
+                                .strong(),
+                        );
+                        centered_label(
+                            ui,
+                            egui::RichText::new("Until the previous settings are restored")
+                                .size(13.0)
+                                .weak(),
+                        );
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::ProgressBar::new(
+                                (remaining.as_secs_f32() / 10.0).clamp(0.0, 1.0),
+                            )
+                            .desired_width(width)
+                            .desired_height(4.0),
+                        );
+                        ui.add_space(16.0);
+
+                        egui::Frame::new()
+                            .fill(ui.visuals().extreme_bg_color)
+                            .corner_radius(8.0)
+                            .inner_margin(12.0)
+                            .show(ui, |ui| {
+                                ui.set_width((width - 24.0).max(100.0));
+                                ui.vertical_centered(|ui| {
+                                    centered_label(
+                                        ui,
+                                        egui::RichText::new("Applied configuration")
+                                            .size(13.0)
+                                            .weak(),
+                                    );
+                                    let name = app.state.current_profile_name.trim();
+                                    if !name.is_empty() && !name.starts_with("Auto - ") {
+                                        ui.add_space(4.0);
+                                        centered_label(
+                                            ui,
+                                            egui::RichText::new(name).size(16.0).strong(),
+                                        );
+                                    }
+                                    if let Some(profile) = &app.state.current_profile {
+                                        for (index, display) in
+                                            confirmation_displays(profile).iter().enumerate()
+                                        {
+                                            ui.add_space(8.0);
+                                            if index > 0 {
+                                                ui.separator();
+                                                ui.add_space(4.0);
+                                            }
+                                            centered_label(
+                                                ui,
+                                                egui::RichText::new(&display.heading)
+                                                    .size(16.0)
+                                                    .strong(),
+                                            )
+                                            .on_hover_text(&display.tooltip);
+                                            centered_label(
+                                                ui,
+                                                egui::RichText::new(&display.details)
+                                                    .size(13.0)
+                                                    .weak(),
+                                            );
+                                        }
+                                    }
+                                });
+                            });
+
+                        if let Some(warning) = &app.state.confirmation_warning {
+                            ui.add_space(10.0);
+                            ui.collapsing(
+                                egui::RichText::new("Verification notice")
+                                    .color(ui.visuals().warn_fg_color),
+                                |ui| {
+                                    centered_label(ui, egui::RichText::new(warning).size(13.0));
+                                },
+                            );
+                        }
+                        ui.add_space(18.0);
+                        ui.horizontal(|ui| {
+                            let gap = 12.0;
+                            ui.spacing_mut().item_spacing.x = gap;
+                            let button_width = ((ui.available_width() - gap) / 2.0).max(50.0);
+                            keep = ui
+                                .add_sized(
+                                    [button_width, 44.0],
+                                    egui::Button::new(
+                                        egui::RichText::new("Keep settings").size(16.0).strong(),
+                                    )
+                                    .fill(ui.visuals().selection.bg_fill),
+                                )
+                                .clicked();
+                            revert = ui
+                                .add_sized(
+                                    [button_width, 44.0],
+                                    egui::Button::new(egui::RichText::new("Revert").size(16.0)),
+                                )
+                                .clicked();
+                        });
+                    });
+                });
+        });
+    if keep {
+        app.state.pending_confirmation = false;
+        app.state.confirm_deadline = None;
+        app.state.previous_config_contents = None;
+        app.state.confirmation_warning = None;
+        app.state.status = format!(
+            "Profile '{}' confirmed",
+            app.state.current_profile_name.trim()
+        );
+    } else if revert {
+        app.revert_pending_configuration(false);
+    } else {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
 }
 
 // (identify overlay rendering moved to overlay_app.rs)
@@ -512,7 +913,8 @@ fn render_canvas(app: &mut KanshiApp, ui: &mut egui::Ui, editable: bool) {
     let available = ui.available_size();
 
     // Build a list of visible (non-mirroring) screen indices and precompute
-    // UI rects only for those. Mirrored screens are not shown on the canvas.
+    // UI rects only for those. Mirror destinations are shown as source badges,
+    // not as independently draggable desktop rectangles.
     // Only show screens that are enabled and not mirroring on the canvas.
     let visible_indices: Vec<usize> = (0..profile.screens.len())
         .filter(|&i| profile.screens[i].enabled && !profile.screens[i].mirror)
@@ -531,10 +933,10 @@ fn render_canvas(app: &mut KanshiApp, ui: &mut egui::Ui, editable: bool) {
     // for sizes) so we can make the scrollable content large enough to contain
     // all visible screens. We convert to UI pixels later by multiplying by
     // PIXELS_PER_MODE_PIXEL.
-    let mut min_px_x = std::f32::INFINITY;
-    let mut min_px_y = std::f32::INFINITY;
-    let mut max_px_right = std::f32::NEG_INFINITY;
-    let mut max_px_bottom = std::f32::NEG_INFINITY;
+    let mut min_px_x = f32::INFINITY;
+    let mut min_px_y = f32::INFINITY;
+    let mut max_px_right = f32::NEG_INFINITY;
+    let mut max_px_bottom = f32::NEG_INFINITY;
     if !visible_indices.is_empty() {
         for &i in &visible_indices {
             let s = &profile.screens[i];
@@ -585,14 +987,15 @@ fn render_canvas(app: &mut KanshiApp, ui: &mut egui::Ui, editable: bool) {
         .auto_shrink([false, false])
         .id_salt("canvas-scroll")
         .show(ui, |ui| {
-            let (content_rect, _) = ui.allocate_exact_size(Vec2::new(content_w, content_h), Sense::hover());
+            let (content_rect, _) =
+                ui.allocate_exact_size(Vec2::new(content_w, content_h), Sense::hover());
             let painter = ui.painter_at(content_rect);
 
             // Draw a faint border around the visible content area for clarity.
             painter.rect_stroke(
                 content_rect,
                 0.0,
-                Stroke::new(1.0, Color32::from_gray(80)),
+                Stroke::new(1.0_f32, Color32::from_gray(80)),
                 StrokeKind::Inside,
             );
 
@@ -613,8 +1016,12 @@ fn render_canvas(app: &mut KanshiApp, ui: &mut egui::Ui, editable: bool) {
                 .unwrap_or(min_px_y as i32);
             let mut rects: Vec<Rect> = visible_indices
                 .iter()
-                .map(|&i| screen_rect_from_config(&profile.screens[i], content_rect, origin_x, origin_y))
+                .map(|&i| {
+                    screen_rect_from_config(&profile.screens[i], content_rect, origin_x, origin_y)
+                })
                 .collect();
+            let mut regular_drop = None;
+            let mut miniature_drop = None;
 
             // From here on the code mirrors the non-scrolling path but uses
             // the scrollable content_rect and precomputed rects.
@@ -634,6 +1041,8 @@ fn render_canvas(app: &mut KanshiApp, ui: &mut egui::Ui, editable: bool) {
 
                     // If this is a new drag for this screen, capture the anchor offset
                     if app.state.drag_anchor_screen != Some(i) {
+                        app.state.drag_start_position =
+                            Some((profile.screens[i].pos_x, profile.screens[i].pos_y));
                         let anchor_offset_x = pointer_pos.x - screen_rect.left();
                         let anchor_offset_y = pointer_pos.y - screen_rect.top();
                         app.state.drag_anchor_screen = Some(i);
@@ -651,8 +1060,10 @@ fn render_canvas(app: &mut KanshiApp, ui: &mut egui::Ui, editable: bool) {
                     // Desired rectangle positioned so the pointer stays at the same relative offset
                     let desired_left = pointer_pos.x - anchor_x;
                     let desired_top = pointer_pos.y - anchor_y;
-                    let desired =
-                        Rect::from_min_size(Pos2::new(desired_left, desired_top), screen_rect.size());
+                    let desired = Rect::from_min_size(
+                        Pos2::new(desired_left, desired_top),
+                        screen_rect.size(),
+                    );
 
                     // Build list of other screens' UI rects for snapping. rects[]
                     // were created by screen_rect_from_config and already map stored
@@ -690,8 +1101,8 @@ fn render_canvas(app: &mut KanshiApp, ui: &mut egui::Ui, editable: bool) {
                     // Convert final_rect UI coords back to stored physical pos_x/pos_y
                     let new_x_ui = final_rect.left() - (content_rect.left() + CANVAS_MARGIN);
                     let new_y_ui = final_rect.top() - (content_rect.top() + CANVAS_MARGIN);
-                    let new_pos_x = (new_x_ui / PIXELS_PER_MODE_PIXEL) as f32 + origin_x as f32;
-                    let new_pos_y = (new_y_ui / PIXELS_PER_MODE_PIXEL) as f32 + origin_y as f32;
+                    let new_pos_x = (new_x_ui / PIXELS_PER_MODE_PIXEL) + origin_x as f32;
+                    let new_pos_y = (new_y_ui / PIXELS_PER_MODE_PIXEL) + origin_y as f32;
 
                     let screen = &mut profile.screens[i];
                     screen.pos_x = new_pos_x.round() as i32;
@@ -701,17 +1112,28 @@ fn render_canvas(app: &mut KanshiApp, ui: &mut egui::Ui, editable: bool) {
                     screen_rect = screen_rect_from_config(screen, content_rect, origin_x, origin_y);
                     rects[vis_idx] = screen_rect;
 
-                    // If dragging ended, clear the anchor and restore canvas origin
-                    if response.drag_stopped() {
-                        app.state.drag_anchor_screen = None;
-                        app.state.drag_anchor_offset = None;
-                        app.state.drag_snap_active = false;
-                        app.state.drag_canvas_origin = None;
-                    }
+                }
+                // drag_stopped is a separate frame from dragged.
+                if editable && response.drag_stopped() {
+                    regular_drop = Some(i);
                 }
 
                 // Borrow the (possibly-updated) screen for drawing
                 let screen = &profile.screens[i];
+                let destinations: Vec<_> = mirror_destinations(&profile.screens, screen)
+                    .into_iter().map(|index| &profile.screens[index]).collect();
+                let badges = (!destinations.is_empty())
+                    .then(|| mirror_badge_layout(screen_rect, destinations.len()));
+                if !destinations.is_empty() {
+                    let names = destinations.iter()
+                        .map(|s| format!("• {} ({})", s.id, s.connector_name))
+                        .collect::<Vec<_>>().join("\n");
+                    response.on_hover_text(format!(
+                        "Bildquelle: {} ({})\nWird gespiegelt auf:\n{}\n\nKleine Monitore auf freie Fläche ziehen, um die Spiegelung zu lösen.\nVorschau des bearbeiteten Profils; Änderungen werden mit Apply übernommen.",
+                        screen.id, screen.connector_name, names,
+                    ));
+                }
+                let screen_painter = painter.with_clip_rect(screen_rect.intersect(painter.clip_rect()));
 
                 // Use deterministic color per-screen as background when enabled,
                 // fallback to gray when disabled so the user can tell disabled
@@ -724,7 +1146,9 @@ fn render_canvas(app: &mut KanshiApp, ui: &mut egui::Ui, editable: bool) {
                 } else {
                     Color32::from_rgb(65, 65, 65)
                 };
-                painter.rect_filled(screen_rect, 0.0, fill);
+                screen_painter.rect_filled(screen_rect, 0.0, fill);
+                let text_rect = badges.as_ref().map_or(screen_rect, |layout| layout.text_rect);
+                let painter = screen_painter.with_clip_rect(text_rect.intersect(screen_painter.clip_rect()));
 
                 // Show centered title + metadata. Title is slightly larger.
                 let s = screen.scale as f32;
@@ -758,8 +1182,8 @@ fn render_canvas(app: &mut KanshiApp, ui: &mut egui::Ui, editable: bool) {
 
                 // Layout constraints
                 let padding = 6.0;
-                let avail_w = (screen_rect.width() - padding * 2.0).max(16.0);
-                let avail_h = (screen_rect.height() - padding * 2.0).max(16.0);
+                let avail_w = (text_rect.width() - padding * 2.0).max(16.0);
+                let avail_h = (text_rect.height() - padding * 2.0).max(16.0);
 
                 // Initial font sizes
                 let mut f_title = 15.0f32;
@@ -804,8 +1228,8 @@ fn render_canvas(app: &mut KanshiApp, ui: &mut egui::Ui, editable: bool) {
                 }
 
                 // Draw lines centered and vertically stacked, with small spacing
-                let center_x = screen_rect.center().x;
-                let mut y = screen_rect.center().y
+                let center_x = text_rect.center().x;
+                let mut y = text_rect.center().y
                     - (line_h(f_title) + line_h(f_display) + line_h(f_res) + line_h(f_scale)) / 2.0;
 
                 painter.text(
@@ -842,13 +1266,106 @@ fn render_canvas(app: &mut KanshiApp, ui: &mut egui::Ui, editable: bool) {
                     FontId::proportional(f_scale),
                     Color32::WHITE,
                 );
+                if let Some(layout) = &badges {
+                    paint_mirror_badges(&screen_painter, layout, &destinations, &active_color_ids);
+                    for (slot, destination) in layout.slots.iter()
+                        .zip(destinations.iter()).take(layout.shown_destinations)
+                    {
+                        let destination_index = profile.screens.iter()
+                            .position(|s| s.screen_identifier() == destination.screen_identifier())
+                            .expect("destination belongs to this profile");
+                        let badge_response = ui.interact(
+                            *slot,
+                            ui.make_persistent_id(("mirror-drag", destination.screen_identifier())),
+                            if editable { Sense::drag() } else { Sense::hover() },
+                        );
+                        if editable && badge_response.drag_started() {
+                            app.state.drag_mirror_screen = Some(destination_index);
+                        }
+                        if editable && badge_response.drag_stopped() {
+                            miniature_drop = Some(destination_index);
+                        }
+                        badge_response.on_hover_text(format!(
+                            "{} ({}) zeigt das Bild von {}.\nZum Lösen auf freie Fläche ziehen; zum Wechseln auf einen anderen Monitor ziehen.\nMit Apply übernehmen.",
+                            destination.id, destination.connector_name, screen.connector_name,
+                        ));
+                    }
+                }
+            }
+            let dragging = app.state.drag_mirror_screen.or(app.state.drag_anchor_screen);
+            let pointer = ui.ctx().pointer_interact_pos();
+            let target = dragging.zip(pointer)
+                .filter(|(_, pointer)| painter.clip_rect().contains(*pointer))
+                .and_then(|(index, pointer)| mirror_drop_target(
+                    &profile.screens, &visible_indices, &rects, index, pointer,
+                ));
+            if let Some(index) = target
+                && let Some(slot) = visible_indices.iter().position(|&i| i == index)
+            {
+                let rect = rects[slot];
+                painter.rect_stroke(rect.shrink(2.0), 0.0, Stroke::new(3.0_f32, Color32::YELLOW), StrokeKind::Inside);
+                painter.text(rect.center_top() + Vec2::new(0.0, 6.0), Align2::CENTER_TOP,
+                    "Hier spiegeln", FontId::proportional(13.0), Color32::YELLOW);
+            }
+            if let Some(index) = app.state.drag_mirror_screen && let Some(pointer) = pointer {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                let ghost = Rect::from_center_size(pointer, Vec2::new(86.0, 38.0));
+                let color = color_for_id_among(&profile.screens[index].screen_identifier(), &active_color_ids);
+                painter.rect_filled(ghost, 3.0, color);
+                painter.rect_stroke(ghost, 3.0, Stroke::new(2.0_f32, Color32::WHITE), StrokeKind::Inside);
+                painter.text(ghost.center(), Align2::CENTER_CENTER,
+                    &profile.screens[index].connector_name, FontId::proportional(12.0), Color32::WHITE);
+            }
+            if let Some(index) = miniature_drop.or(regular_drop) {
+                if let Some(target) = target {
+                    set_mirror_target(&mut profile.screens, index, target);
+                    app.state.status = "Spiegelung geändert — mit Apply übernehmen".into();
+                } else if miniature_drop.is_some()
+                    && let Some(pointer) = pointer
+                    && painter.clip_rect().intersect(content_rect).contains(pointer)
+                    && !rects.iter().any(|rect| rect.contains(pointer))
+                {
+                    detach_mirror(&mut profile.screens[index], pointer, content_rect, origin_x, origin_y);
+                    app.state.status = "Spiegelung gelöst — mit Apply übernehmen".into();
+                } else if regular_drop.is_some()
+                    && let Some(pointer) = pointer
+                    && mirror_geometry_target(&profile.screens, &visible_indices, &rects, index, pointer).is_some()
+                    && !mirror_destinations(&profile.screens, &profile.screens[index]).is_empty()
+                {
+                    if let Some((x, y)) = app.state.drag_start_position {
+                        profile.screens[index].pos_x = x;
+                        profile.screens[index].pos_y = y;
+                    }
+                    app.state.error_dialog = Some(
+                        "Dieser Bildschirm dient bereits als Spiegelungsquelle. Bitte zuerst seine kleinen Spiegelungs-Monitore herausziehen, bevor er selbst einen anderen Bildschirm spiegeln kann.".into()
+                    );
+                }
+                app.state.drag_mirror_screen = None;
+                app.state.drag_anchor_screen = None;
+                app.state.drag_start_position = None;
+                app.state.drag_anchor_offset = None;
+                app.state.drag_snap_active = false;
+                app.state.drag_canvas_origin = None;
+            }
+            if !ui.ctx().input(|input| input.pointer.any_down()) {
+                app.state.drag_mirror_screen = None;
+                app.state.drag_anchor_screen = None;
+                app.state.drag_start_position = None;
+                app.state.drag_anchor_offset = None;
+                app.state.drag_snap_active = false;
+                app.state.drag_canvas_origin = None;
             }
         });
 
     // Align button moved to the bottom bar; no canvas overlay here.
 }
 
-fn screen_rect_from_config(screen: &ScreenConfig, canvas: Rect, origin_x: i32, origin_y: i32) -> Rect {
+fn screen_rect_from_config(
+    screen: &ScreenConfig,
+    canvas: Rect,
+    origin_x: i32,
+    origin_y: i32,
+) -> Rect {
     // Show the virtual (logical) resolution when scale is applied. Virtual
     // width/height are physical dimensions divided by scale. Positions are
     // stored in physical pixels, so convert them to virtual coordinates for
@@ -859,9 +1376,15 @@ fn screen_rect_from_config(screen: &ScreenConfig, canvas: Rect, origin_x: i32, o
     // reduced by the scale when displayed.
     // Account for rotation: swap width/height for 90/270
     let (phys_w, phys_h) = if screen.rotation % 180 != 0 {
-        (screen.selected_mode.height as f32, screen.selected_mode.width as f32)
+        (
+            screen.selected_mode.height as f32,
+            screen.selected_mode.width as f32,
+        )
     } else {
-        (screen.selected_mode.width as f32, screen.selected_mode.height as f32)
+        (
+            screen.selected_mode.width as f32,
+            screen.selected_mode.height as f32,
+        )
     };
     let w = (phys_w / scale) * PIXELS_PER_MODE_PIXEL;
     let h = (phys_h / scale) * PIXELS_PER_MODE_PIXEL;
@@ -901,10 +1424,8 @@ fn snap_rect_to_others(mut rect: Rect, others: &[Rect], threshold_ui: f32) -> Re
         ];
         for &dx in &candidates_x {
             let adx = dx.abs();
-            if adx <= threshold_ui {
-                if best_dx.map(|b| adx < b.abs()).unwrap_or(true) {
-                    best_dx = Some(dx);
-                }
+            if adx <= threshold_ui && best_dx.map(|b| adx < b.abs()).unwrap_or(true) {
+                best_dx = Some(dx);
             }
         }
 
@@ -917,10 +1438,8 @@ fn snap_rect_to_others(mut rect: Rect, others: &[Rect], threshold_ui: f32) -> Re
         ];
         for &dy in &candidates_y {
             let ady = dy.abs();
-            if ady <= threshold_ui {
-                if best_dy.map(|b| ady < b.abs()).unwrap_or(true) {
-                    best_dy = Some(dy);
-                }
+            if ady <= threshold_ui && best_dy.map(|b| ady < b.abs()).unwrap_or(true) {
+                best_dy = Some(dy);
             }
         }
     }
@@ -931,3 +1450,360 @@ fn snap_rect_to_others(mut rect: Rect, others: &[Rect], threshold_ui: f32) -> Re
     rect
 }
 // consider_axis_candidate removed (unused)
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confirmation_details_show_connectors_and_mirror_direction_not_internal_keys() {
+        let mut screens = screens();
+        screens[2].enabled = false;
+        set_mirror_target(&mut screens, 1, 0);
+        let profile = crate::model::Profile {
+            name: "Auto - internal||keys".into(),
+            screens,
+            raw_range: None,
+        };
+        let displays = confirmation_displays(&profile);
+        assert_eq!(displays[0].heading, "DP-1");
+        assert!(displays[0].details.contains("1920 × 1080"));
+        assert_eq!(displays[1].heading, "DP-2 ← DP-1");
+        assert!(displays[1].details.contains("Mirror · Fit to screen"));
+        assert_eq!(displays[2].details, "Disabled");
+        assert!(
+            displays
+                .iter()
+                .all(|d| !d.heading.contains("||") && !d.details.contains("||"))
+        );
+    }
+
+    #[test]
+    fn countdown_gives_the_entire_last_second_before_reverting() {
+        use std::time::Duration;
+        assert_eq!(countdown_seconds(Duration::from_secs(10)), 10);
+        assert_eq!(countdown_seconds(Duration::from_millis(3100)), 4);
+        assert_eq!(countdown_seconds(Duration::from_millis(100)), 1);
+        assert_eq!(countdown_seconds(Duration::ZERO), 0);
+    }
+
+    fn confirmation_frame(
+        ctx: &egui::Context,
+        app: &mut KanshiApp,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 800.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| render_confirmation_dialog(app, ctx),
+        )
+    }
+
+    fn dialog_text(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Rect, f32)> {
+        fn collect(shape: &egui::Shape, texts: &mut Vec<(String, Rect, f32)>) {
+            match shape {
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, texts);
+                    }
+                }
+                egui::Shape::Text(text) => texts.push((
+                    text.galley.job.text.clone(),
+                    text.galley.rect.translate(text.pos.to_vec2()),
+                    text.galley
+                        .job
+                        .sections
+                        .iter()
+                        .map(|s| s.format.font_id.size)
+                        .fold(0.0, f32::max),
+                )),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for shape in shapes {
+            collect(&shape.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn confirmation_is_centered_readable_and_keep_stops_the_timer() {
+        let mut screens = screens();
+        screens.truncate(2);
+        set_mirror_target(&mut screens, 1, 0);
+        let name = "Auto - Internal display identifiers||DP-1+DP-2".to_string();
+        let mut app = KanshiApp {
+            state: crate::model::AppState {
+                current_profile: Some(crate::model::Profile {
+                    name: name.clone(),
+                    screens,
+                    raw_range: None,
+                }),
+                current_profile_name: name.clone(),
+                pending_confirmation: true,
+                confirm_deadline: Some(Instant::now() + std::time::Duration::from_secs(10)),
+                previous_config_contents: Some("previous".into()),
+                status: format!("Applied profile '{name}' (confirming...)"),
+                ..Default::default()
+            },
+            config_path: std::path::PathBuf::from("unused-test-config"),
+        };
+        let ctx = egui::Context::default();
+        confirmation_frame(&ctx, &mut app, vec![]);
+        let output = confirmation_frame(&ctx, &mut app, vec![]);
+        let texts = dialog_text(&output.shapes);
+        let heading = texts
+            .iter()
+            .find(|t| t.0 == "Keep these display settings?")
+            .unwrap();
+        assert!(heading.2 >= 24.0);
+        assert!(
+            (heading.1.center().x - 400.0).abs() < 3.0,
+            "{:?}",
+            heading.1
+        );
+        assert!(texts.iter().any(|t| t.0 == "DP-2 ← DP-1"));
+        assert!(
+            texts
+                .iter()
+                .all(|t| !t.0.contains("Internal display identifiers"))
+        );
+        let keep = texts
+            .iter()
+            .find(|t| t.0 == "Keep settings")
+            .unwrap()
+            .1
+            .center();
+        assert!(
+            keep.y - heading.1.center().y < 400.0,
+            "Dialog should not contain a large empty area"
+        );
+        confirmation_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(keep), pointer_button(keep, true)],
+        );
+        confirmation_frame(&ctx, &mut app, vec![pointer_button(keep, false)]);
+        assert!(!app.state.pending_confirmation);
+        assert!(app.state.confirm_deadline.is_none());
+        assert!(app.state.previous_config_contents.is_none());
+    }
+
+    fn canvas_frame(ctx: &egui::Context, app: &mut KanshiApp, events: Vec<egui::Event>) -> Rect {
+        let mut canvas = Rect::NOTHING;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 768.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    canvas = Rect::from_min_size(ui.cursor().min, ui.available_size());
+                    render_canvas(app, ui, true);
+                });
+            },
+        );
+        canvas
+    }
+
+    fn pointer_button(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn actual_canvas_drag_and_drop_mirrors_and_detaches_thumbnail() {
+        let mut screens = screens();
+        screens.truncate(2);
+        screens[1].pos_x = 2400;
+        let mut app = KanshiApp {
+            state: crate::model::AppState {
+                current_profile: Some(crate::model::Profile {
+                    name: "Test".into(),
+                    screens,
+                    raw_range: None,
+                }),
+                ..Default::default()
+            },
+            config_path: std::path::PathBuf::from("unused-test-config"),
+        };
+        let ctx = egui::Context::default();
+        canvas_frame(&ctx, &mut app, vec![]);
+        let canvas = canvas_frame(&ctx, &mut app, vec![]);
+        let profile = app.state.current_profile.as_ref().unwrap();
+        let source = screen_rect_from_config(&profile.screens[0], canvas, 0, 0);
+        let destination = screen_rect_from_config(&profile.screens[1], canvas, 0, 0);
+        canvas_frame(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(destination.center()),
+                pointer_button(destination.center(), true),
+            ],
+        );
+        canvas_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(source.center())],
+        );
+        canvas_frame(&ctx, &mut app, vec![pointer_button(source.center(), false)]);
+        assert!(app.state.current_profile.as_ref().unwrap().screens[1].mirror);
+        assert!(app.state.drag_anchor_screen.is_none());
+
+        // Warm the new miniature's hit-test rectangle, then pull it into free space.
+        canvas_frame(&ctx, &mut app, vec![]);
+        canvas_frame(&ctx, &mut app, vec![]);
+        let badge = mirror_badge_layout(source, 1).slots[0].center();
+        let free = Pos2::new(650.0, 450.0);
+        canvas_frame(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(badge),
+                pointer_button(badge, true),
+            ],
+        );
+        canvas_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(free)]);
+        canvas_frame(&ctx, &mut app, vec![pointer_button(free, false)]);
+        let profile = app.state.current_profile.as_ref().unwrap();
+        assert!(!profile.screens[1].mirror);
+        assert!(profile.screens[1].mirror_target.is_none());
+        assert_eq!((profile.screens[0].pos_x, profile.screens[0].pos_y), (0, 0));
+        assert!(app.state.drag_mirror_screen.is_none());
+        assert!(
+            !app.state.pending_confirmation,
+            "Dragging must not apply the config"
+        );
+    }
+
+    fn screens() -> Vec<ScreenConfig> {
+        (0..3)
+            .map(|i| ScreenConfig {
+                id: "Identical display".into(),
+                connector_name: format!("DP-{}", i + 1),
+                enabled: true,
+                selected_mode: OutputMode {
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60.0,
+                },
+                available_modes: vec![],
+                scale: 1.0,
+                rotation: 0,
+                pos_x: i * 1920,
+                pos_y: 0,
+                mirror: false,
+                mirror_target: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn badges_match_composite_source_and_ignore_disabled_mirrors() {
+        let mut screens = screens();
+        set_mirror_target(&mut screens, 1, 0);
+        assert_eq!(mirror_destinations(&screens, &screens[0]), vec![1]);
+        assert!(mirror_destinations(&screens, &screens[2]).is_empty());
+        screens[1].enabled = false;
+        assert!(mirror_destinations(&screens, &screens[0]).is_empty());
+    }
+
+    #[test]
+    fn badge_layout_keeps_text_and_thumbnails_separate_and_inside_source() {
+        for width in [20.0, 64.0, 120.0, 230.0, 600.0] {
+            for height in [20.0, 64.0, 144.0, 300.0] {
+                for count in [1, 2, 10] {
+                    let rect =
+                        Rect::from_min_size(Pos2::new(100.0, 200.0), Vec2::new(width, height));
+                    let layout = mirror_badge_layout(rect, count);
+                    assert!(rect.contains_rect(layout.text_rect));
+                    assert!(rect.contains_rect(layout.footer));
+                    assert!(layout.text_rect.bottom() <= layout.footer.top());
+                    assert!(layout.shown_destinations <= count);
+                    for slot in &layout.slots {
+                        assert!(layout.footer.contains_rect(*slot));
+                        assert!(slot.width() > 0.0 && slot.height() > 0.0);
+                    }
+                    for pair in layout.slots.windows(2) {
+                        assert!(pair[0].right() < pair[1].left());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overflow_badge_counts_hidden_destinations() {
+        let layout =
+            mirror_badge_layout(Rect::from_min_size(Pos2::ZERO, Vec2::new(230.0, 144.0)), 10);
+        assert_eq!(layout.slots.len(), 3);
+        assert_eq!(layout.shown_destinations, 2);
+        assert_eq!(10 - layout.shown_destinations, 8);
+    }
+
+    #[test]
+    fn dropping_on_another_monitor_sets_mirror_without_changing_source() {
+        let mut screens = screens();
+        let source_before = screens[0].clone();
+        let rects = [
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 120.0)),
+            Rect::from_min_size(Pos2::new(250.0, 0.0), Vec2::new(200.0, 120.0)),
+        ];
+        let target = mirror_drop_target(&screens, &[0, 1], &rects, 1, rects[0].center()).unwrap();
+        set_mirror_target(&mut screens, 1, target);
+        assert!(screens[1].mirror);
+        assert_eq!(
+            screens[1].mirror_target,
+            Some(screens[0].screen_identifier())
+        );
+        assert_eq!(screens[0].pos_x, source_before.pos_x);
+        assert_eq!(screens[0].scale, source_before.scale);
+        assert!(mirror_drop_target(&screens, &[0, 1], &rects, 0, rects[1].center()).is_none());
+    }
+
+    #[test]
+    fn edge_arrangement_is_not_treated_as_mirror_drop() {
+        let screens = screens();
+        let rects = [Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 120.0))];
+        assert!(mirror_drop_target(&screens, &[0], &rects, 1, Pos2::new(2.0, 60.0)).is_none());
+        assert!(mirror_drop_target(&screens, &[0], &rects, 0, rects[0].center()).is_none());
+    }
+
+    #[test]
+    fn dragging_miniature_out_restores_independent_output_at_drop_position() {
+        let mut screens = screens();
+        set_mirror_target(&mut screens, 1, 0);
+        let canvas = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(1000.0, 800.0));
+        let pointer = Pos2::new(600.0, 500.0);
+        detach_mirror(&mut screens[1], pointer, canvas, -100, 50);
+        assert!(!screens[1].mirror);
+        assert!(screens[1].mirror_target.is_none());
+        let restored = screen_rect_from_config(&screens[1], canvas, -100, 50);
+        assert!(restored.center().distance(pointer) < 0.2);
+        assert!(mirror_destinations(&screens, &screens[0]).is_empty());
+    }
+
+    #[test]
+    fn miniature_can_switch_sources_without_creating_a_mirror_chain() {
+        let mut screens = screens();
+        set_mirror_target(&mut screens, 1, 0);
+        set_mirror_target(&mut screens, 1, 2);
+        assert!(mirror_destinations(&screens, &screens[0]).is_empty());
+        assert_eq!(mirror_destinations(&screens, &screens[2]), vec![1]);
+        let profile = crate::model::Profile {
+            name: "Test".into(),
+            screens,
+            raw_range: None,
+        };
+        assert!(crate::mirror::validate(&profile).is_ok());
+    }
+}

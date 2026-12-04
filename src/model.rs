@@ -26,6 +26,8 @@ pub struct RuntimeOutput {
     pub serial: Option<String>,
     pub active: bool,
     pub current_scale: f64,
+    pub current_mode: Option<OutputMode>,
+    pub current_rotation: i32,
     pub available_modes: Vec<OutputMode>,
     pub layout_x: i32,
     pub layout_y: i32,
@@ -64,8 +66,8 @@ pub struct ScreenConfig {
     pub pos_y: i32,
     // Mirroring: when true this screen mirrors another target specified by
     // `mirror_target` (the target's composite screen identifier: id||connector).
-    // When mirroring, the screen should not be shown on the canvas and is
-    // positioned/scaled to fit the target on save.
+    // On the canvas it appears as a miniature on its source. On save it is
+    // placed on a separate output running wl-mirror with fit scaling.
     pub mirror: bool,
     pub mirror_target: Option<String>,
     // Rotation in degrees: 0, 90, 180, 270
@@ -102,6 +104,7 @@ pub struct AppState {
     pub current_profile_name: String,
     pub current_profile_read_only: bool,
     pub status: String,
+    pub error_dialog: Option<String>,
     pub settings: AppSettings,
     pub identify_enabled: bool,
     pub identify_last_reposition: Option<Instant>,
@@ -111,6 +114,7 @@ pub struct AppState {
     // rejects, the previous configuration (raw config file contents) is
     // restored.
     pub pending_confirmation: bool,
+    pub confirmation_warning: Option<String>,
     pub confirm_deadline: Option<Instant>,
     pub previous_config_contents: Option<String>,
     // If true, show the one-time first-run informational dialog when the
@@ -119,6 +123,9 @@ pub struct AppState {
     // Drag anchor state used during interactive dragging so the rectangle
     // remains under the cursor after snapping adjustments.
     pub drag_anchor_screen: Option<usize>,
+    pub drag_start_position: Option<(i32, i32)>,
+    // A mirrored output dragged out of its miniature on the source monitor.
+    pub drag_mirror_screen: Option<usize>,
     pub drag_anchor_offset: Option<(f32, f32)>,
     // Whether snapping was active during the current drag session
     pub drag_snap_active: bool,
@@ -200,7 +207,80 @@ pub fn best_mode(modes: &[OutputMode]) -> Option<OutputMode> {
     })
 }
 
+pub fn mode_for_current_layout(output: &RuntimeOutput) -> Option<OutputMode> {
+    if !output.active {
+        return best_mode(&output.available_modes);
+    }
+
+    let width = output.layout_width.unsigned_abs() as f64;
+    let height = output.layout_height.unsigned_abs() as f64;
+    let scale = output.current_scale.max(0.1);
+
+    // Compositors do not consistently report layout dimensions in physical or
+    // logical pixels. Accept either representation when finding the current mode.
+    output.available_modes.iter().cloned().min_by(|a, b| {
+        let error = |mode: &OutputMode| {
+            let direct = (mode.width as f64 - width).abs() + (mode.height as f64 - height).abs();
+            let scaled = (mode.width as f64 - width * scale).abs()
+                + (mode.height as f64 - height * scale).abs();
+            direct.min(scaled)
+        };
+        error(a)
+            .partial_cmp(&error(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                b.refresh_hz
+                    .partial_cmp(&a.refresh_hz)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    })
+}
+
 pub fn trim_float(v: f64) -> String {
     let s = format!("{v:.3}");
     s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selects_mode_matching_scaled_layout() {
+        let output = RuntimeOutput {
+            connector_name: "eDP-1".to_string(),
+            make: None,
+            model: None,
+            serial: None,
+            active: true,
+            current_scale: 2.0,
+            current_mode: None,
+            current_rotation: 0,
+            available_modes: vec![
+                OutputMode {
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60.0,
+                },
+                OutputMode {
+                    width: 2560,
+                    height: 1600,
+                    refresh_hz: 60.0,
+                },
+            ],
+            layout_x: 0,
+            layout_y: 0,
+            layout_width: 1280,
+            layout_height: 800,
+        };
+
+        assert_eq!(
+            mode_for_current_layout(&output),
+            Some(OutputMode {
+                width: 2560,
+                height: 1600,
+                refresh_hz: 60.0
+            })
+        );
+    }
 }

@@ -1,7 +1,7 @@
 use std::process::{Command, Stdio};
 
 use crate::compositor::{Compositor, detect_compositor};
-use crate::model::{trim_float, RuntimeOutput};
+use crate::model::{RuntimeOutput, trim_float};
 
 fn launch_overlay_process(output: &RuntimeOutput, color: egui::Color32) -> Option<u32> {
     let exe = std::env::current_exe().ok()?;
@@ -127,7 +127,7 @@ pub fn spawn_identify_overlays(outputs: &[RuntimeOutput]) -> Vec<u32> {
 }
 
 pub fn kill_identify_overlays(pids: &mut Vec<u32>) {
-    for pid in pids.iter().copied() {
+    for pid in pids.iter() {
         let _ = Command::new("kill")
             .arg("-KILL")
             .arg(pid.to_string())
